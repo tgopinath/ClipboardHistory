@@ -1,11 +1,19 @@
 import AppKit
 import SwiftUI
 
-@MainActor func render(dark: Bool, query: String, selected: Int, file: String, store: ClipStore, settings: Settings) {
+@MainActor let noActions = Actions(pick: { _ in }, pickSnippet: { _ in }, copyAll: { _ in }, copyText: { _ in }, open: { _ in },
+    clear: {}, unlock: {}, newList: { _ in }, exportBackup: {}, importBackup: {}, exportText: {}, chooseSync: {}, stopSync: {})
+
+@MainActor func render(dark: Bool, query: String, selected: Int, file: String, store: ClipStore, settings: Settings,
+                       tab: Tab = .history, filter: Filter = .all, unlocked: Bool = false, editing: Snippet? = nil) {
     let panel = Panel(store: store)
     panel.query = query
+    panel.tab = tab
+    panel.filter = filter
+    panel.unlocked = unlocked
+    panel.editing = editing
     panel.selected = selected
-    let view = HistoryView(store: store, panel: panel, settings: settings, onPick: { _ in }, onCopyAll: { _ in }, onClear: {})
+    let view = HistoryView(store: store, panel: panel, settings: settings, actions: noActions)
     let bg = dark ? Color(red: 0.165, green: 0.165, blue: 0.18) : Color(red: 0.965, green: 0.965, blue: 0.97)
     let root = view.background(bg).environment(\.colorScheme, dark ? .dark : .light)
     let host = NSHostingView(rootView: root)
@@ -50,7 +58,8 @@ import SwiftUI
         try? FileManager.default.removeItem(at: imgDir.appendingPathComponent("shot.png"))
         try! FileManager.default.copyItem(at: shot, to: imgDir.appendingPathComponent("shot.png"))
         let now = Date()
-        func t(_ s: String, _ ago: Double, pin: Bool = false) -> ClipItem { ClipItem(kind: .text, text: s, date: now.addingTimeInterval(-ago), pinned: pin) }
+        func t(_ s: String, _ ago: Double, pin: Bool = false, list: String? = nil, locked: Bool = false) -> ClipItem {
+            var c = ClipItem(kind: .text, text: s, date: now.addingTimeInterval(-ago)); c.pinned = pin; c.list = list; c.locked = locked; return c }
         func i(_ f: String, _ ago: Double) -> ClipItem { ClipItem(kind: .image, imageFile: f, date: now.addingTimeInterval(-ago)) }
         store.items = [
             t("Kind regards,\nGopinath Thandapani\nSenior Product Designer", 86400 * 6, pin: true),
@@ -60,16 +69,25 @@ import SwiftUI
             t("git commit -m \"Panel: keep picked items in place\"", 240),
             t("Can we move the design review to Thursday at 3 pm?", 780),
             t("#1F2128", 1500),
+            t("HDFC 5021 4410 9921", 1700, locked: true),
             i("icon.png", 3600 * 2),
             t("Menu bar apps should open in under 100 ms and close on Escape.", 3600 * 3),
             t("brew install --cask figma", 3600 * 5),
-            t("Chennai 600 096", 3600 * 7),
+            t("12 Gandhi Road, Chennai 600 096", 3600 * 7, list: "Addresses"),
         ]
+        store.addList("Addresses"); store.addList("Replies")
+        store.saveSnippet(Snippet(name: "Meeting notes header", text: "Design review — {day}, {date}\nAttendees:\nDecisions:"))
+        store.saveSnippet(Snippet(name: "Thanks reply", text: "Thanks! I'll take a look and get back to you by {time} tomorrow."))
+        store.saveSnippet(Snippet(name: "Daily log", text: "{iso} — "))
         let o = args[3]
         render(dark: false, query: "", selected: 2, file: o + "/panel-light.png", store: store, settings: settings)
         render(dark: true, query: "", selected: 2, file: o + "/panel-dark.png", store: store, settings: settings)
         render(dark: false, query: "design", selected: 0, file: o + "/search-light.png", store: store, settings: settings)
         render(dark: true, query: "design", selected: 0, file: o + "/search-dark.png", store: store, settings: settings)
+        render(dark: false, query: "", selected: 0, file: o + "/snippets-light.png", store: store, settings: settings, tab: .snippets)
+        render(dark: true, query: "", selected: 0, file: o + "/snippets-dark.png", store: store, settings: settings, tab: .snippets)
+        render(dark: false, query: "", selected: 0, file: o + "/editor-light.png", store: store, settings: settings,
+               editing: store.snippets.first)
         print("done")
     }
 }

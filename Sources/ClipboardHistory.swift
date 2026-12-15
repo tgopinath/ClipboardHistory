@@ -3,6 +3,9 @@ import SwiftUI
 import Carbon.HIToolbox
 import ServiceManagement
 import CryptoKit
+import Vision
+import LocalAuthentication
+import UniformTypeIdentifiers
 
 // MARK: - Model
 
@@ -14,6 +17,129 @@ struct ClipItem: Codable, Identifiable, Equatable {
     var imageFile: String?
     var date: Date
     var pinned = false
+    /// Name of the list (folder) the item is filed under, if any.
+    var list: String?
+    /// Private items hide their content until you unlock with Touch ID or your password.
+    var locked = false
+    /// Text read from an image clip on the device (Vision), so images are searchable and copyable as text.
+    var ocr: String?
+    /// Last time anything about the item changed; used to merge synced copies.
+    var modified: Date
+
+    init(kind: Kind, text: String? = nil, imageFile: String? = nil, date: Date) {
+        self.kind = kind; self.text = text; self.imageFile = imageFile; self.date = date; self.modified = date
+    }
+
+    enum CodingKeys: String, CodingKey { case id, kind, text, imageFile, date, pinned, list, locked, ocr, modified }
+
+    // Older history files have none of the newer fields, so every field after `date` is optional when reading.
+    init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        kind = try c.decode(Kind.self, forKey: .kind)
+        text = try c.decodeIfPresent(String.self, forKey: .text)
+        imageFile = try c.decodeIfPresent(String.self, forKey: .imageFile)
+        date = try c.decode(Date.self, forKey: .date)
+        pinned = try c.decodeIfPresent(Bool.self, forKey: .pinned) ?? false
+        list = try c.decodeIfPresent(String.self, forKey: .list)
+        locked = try c.decodeIfPresent(Bool.self, forKey: .locked) ?? false
+        ocr = try c.decodeIfPresent(String.self, forKey: .ocr)
+        modified = try c.decodeIfPresent(Date.self, forKey: .modified) ?? date
+    }
+
+    /// Text used for search: the clip itself, or the words found in an image. Private items are not searchable while locked.
+    func searchText(unlocked: Bool) -> String {
+        if locked && !unlocked { return "" }
+        return (text ?? ocr ?? "").lowercased()
+    }
+}
+
+/// A saved piece of text you reuse. {date}, {time}, {day}, {iso} and {clipboard} are filled in when you paste it.
+struct Snippet: Codable, Identifiable, Equatable {
+    var id = UUID()
+    var name: String
+    var text: String
+    var modified = Date()
+
+    static let placeholderHelp = "{date}  {time}  {day}  {iso}  {clipboard}"
+
+    func expanded(clipboard: String?, now: Date = Date()) -> String {
+        func fmt(_ f: String) -> String { let d = DateFormatter(); d.dateFormat = f; return d.string(from: now) }
+        let date = DateFormatter.localizedString(from: now, dateStyle: .medium, timeStyle: .none)
+        let time = DateFormatter.localizedString(from: now, dateStyle: .none, timeStyle: .short)
+        return text
+            .replacingOccurrences(of: "{date}", with: date)
+            .replacingOccurrences(of: "{time}", with: time)
+            .replacingOccurrences(of: "{day}", with: fmt("EEEE"))
+            .replacingOccurrences(of: "{iso}", with: fmt("yyyy-MM-dd"))
+            .replacingOccurrences(of: "{clipboard}", with: clipboard ?? "")
+    }
+}
+
+/// One-click action for a text clip: open a link, write an email, call a number or show an address on a map.
+struct SmartAction {
+    let label: String
+    let icon: String
+    let url: URL
+
+    private static let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue
+        | NSTextCheckingResult.CheckingType.phoneNumber.rawValue | NSTextCheckingResult.CheckingType.address.rawValue)
+
+    static func find(in text: String) -> SmartAction? {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty, t.count < 600, let detector else { return nil }
+        guard let m = detector.firstMatch(in: t, range: NSRange(t.startIndex..., in: t)) else { return nil }
+        switch m.resultType {
+        case .link:
+            guard let url = m.url else { return nil }
+            return url.scheme == "mailto" ? SmartAction(label: "Write email", icon: "envelope", url: url)
+                                          : SmartAction(label: "Open link", icon: "safari", url: url)
+        case .phoneNumber:
+            let digits = (m.phoneNumber ?? "").filter { $0.isNumber || $0 == "+" }
+            guard digits.count >= 6, let url = URL(string: "tel:\(digits)") else { return nil }
+            return SmartAction(label: "Call", icon: "phone", url: url)
+        case .address:
+            let q = (t as NSString).substring(with: m.range)
+            guard let enc = q.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+                  let url = URL(string: "maps://?q=\(enc)") else { return nil }
+            return SmartAction(label: "Show on map", icon: "map", url: url)
+        default: return nil
+        }
+    }
+}
+
+/// Reads text from an image on the device. Nothing leaves the Mac.
+enum OCR {
+    static func text(in png: Data) async -> String? {
+        await Task.detached(priority: .utility) {
+            let req = VNRecognizeTextRequest()
+            req.recognitionLevel = .accurate
+            req.usesLanguageCorrection = true
+            req.automaticallyDetectsLanguage = true
+            try? VNImageRequestHandler(data: png).perform([req])
+            let lines = (req.results ?? []).compactMap { $0.topCandidates(1).first?.string }
+            let joined = lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            return joined.isEmpty ? nil : joined
+        }.value
+    }
+}
+
+/// What a backup or the sync folder holds. Dates are ISO 8601 so the Windows app can read the same file.
+struct Archive: Codable {
+    var app = "ClipboardHistory"
+    var version = 2
+    var device: String
+    var written: Date
+    var items: [ClipItem]
+    var snippets: [Snippet]
+    var lists: [String]
+    /// IDs removed on some device, with when; so a deletion syncs instead of coming back.
+    var deleted: [String: Date]
+    /// Backups embed the images (base64 PNG by file name); the sync folder keeps them as files instead.
+    var images: [String: Data]?
+
+    static let encoder: JSONEncoder = { let e = JSONEncoder(); e.dateEncodingStrategy = .iso8601; e.outputFormatting = [.prettyPrinted, .sortedKeys]; return e }()
+    static let decoder: JSONDecoder = { let d = JSONDecoder(); d.dateDecodingStrategy = .iso8601; return d }()
 }
 
 // MARK: - Store (watches the pasteboard, keeps history on disk)
@@ -23,18 +149,30 @@ final class ClipStore: ObservableObject {
     static let limits = [50, 100, 200, 500, 1000]
 
     @Published private(set) var items: [ClipItem] = []
+    @Published private(set) var snippets: [Snippet] = []
+    @Published private(set) var lists: [String] = []
     @Published var paused = false
     @Published var limit: Int {
         didSet { UserDefaults.standard.set(limit, forKey: "historyLimit"); trim(); save() }
     }
+    /// Folder (for example in iCloud Drive or Dropbox) that history is synced through. nil = sync off.
+    @Published private(set) var syncFolder: URL?
+    @Published private(set) var lastSync: Date?
 
     private let pb = NSPasteboard.general
     private var lastChange: Int
     private var timer: Timer?
+    private var syncTimer: Timer?
+    private var syncWrite: DispatchWorkItem?
+    private var lastSyncWritten: Date?
+    private var deleted: [String: Date] = [:]
     private let dir: URL
     private var fileURL: URL { dir.appendingPathComponent("history.json") }
+    private var snippetsURL: URL { dir.appendingPathComponent("snippets.json") }
+    private var metaURL: URL { dir.appendingPathComponent("meta.json") }
     private var imagesDir: URL { dir.appendingPathComponent("images", isDirectory: true) }
     private let thumbs = NSCache<NSString, NSImage>()
+    private let device = Host.current().localizedName ?? "Mac"
     /// Called whenever a new copy is saved.
     var onRecord: (() -> Void)?
 
@@ -57,6 +195,8 @@ final class ClipStore: ObservableObject {
         timer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.poll() }
         }
+        if let path = UserDefaults.standard.string(forKey: "syncFolder") { startSync(URL(fileURLWithPath: path)) }
+        readMissingOCR()
     }
 
     var unpinnedCount: Int { items.filter { !$0.pinned }.count }
@@ -82,7 +222,7 @@ final class ClipStore: ObservableObject {
     private func addText(_ s: String) {
         if let i = items.firstIndex(where: { $0.kind == .text && $0.text == s }) {
             var existing = items.remove(at: i)
-            existing.date = Date()
+            existing.date = Date(); existing.modified = Date()
             items.insert(existing, at: 0)
         } else {
             items.insert(ClipItem(kind: .text, text: s, date: Date()), at: 0)
@@ -94,13 +234,30 @@ final class ClipStore: ObservableObject {
         let name = String(SHA256.hash(data: png).map { String(format: "%02x", $0) }.joined().prefix(32)) + ".png"
         if let i = items.firstIndex(where: { $0.imageFile == name }) {
             var existing = items.remove(at: i)
-            existing.date = Date()
+            existing.date = Date(); existing.modified = Date()
             items.insert(existing, at: 0)
         } else {
             try? png.write(to: imagesDir.appendingPathComponent(name))
-            items.insert(ClipItem(kind: .image, imageFile: name, date: Date()), at: 0)
+            let item = ClipItem(kind: .image, imageFile: name, date: Date())
+            items.insert(item, at: 0)
+            readText(of: item.id, png: png)
         }
         trim(); save()
+    }
+
+    private func readText(of id: UUID, png: Data) {
+        Task { @MainActor in
+            guard let text = await OCR.text(in: png) else { return }
+            self.update(id) { $0.ocr = text }
+        }
+    }
+
+    /// Images saved before text recognition existed (or synced from another device) get read once, in the background.
+    private func readMissingOCR() {
+        for item in items where item.kind == .image && item.ocr == nil {
+            guard let name = item.imageFile, let png = try? Data(contentsOf: imagesDir.appendingPathComponent(name)) else { continue }
+            readText(of: item.id, png: png)
+        }
     }
 
     /// Puts an item back on the clipboard. It keeps its original time and place in the list.
@@ -110,11 +267,21 @@ final class ClipStore: ObservableObject {
         case .text: pb.setString(item.text ?? "", forType: .string)
         case .image: if let img = image(for: item) { pb.writeObjects([img]) }
         }
+        // A private item stays private in other clipboard tools too.
+        if item.locked { pb.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")) }
         lastChange = pb.changeCount // don't record the pick as a new copy
     }
 
+    func copyText(_ s: String) {
+        pb.clearContents()
+        pb.setString(s, forType: .string)
+        lastChange = pb.changeCount
+    }
+
     /// Copies several items at once: all text joined by new lines, plus any images as extra clipboard items.
+    /// Private items are always left out.
     func copyAll(_ list: [ClipItem]) {
+        let list = list.filter { !$0.locked }
         guard !list.isEmpty else { return }
         let text = list.compactMap { $0.kind == .text ? $0.text : nil }.joined(separator: "\n")
         var objects: [NSPasteboardWriting] = []
@@ -125,14 +292,36 @@ final class ClipStore: ObservableObject {
         lastChange = pb.changeCount // don't record the combined copy as a new history item
     }
 
-    func togglePin(_ item: ClipItem) {
-        guard let i = items.firstIndex(where: { $0.id == item.id }) else { return }
-        items[i].pinned.toggle()
-        trim(); save()
+    /// Text currently on the clipboard, for the {clipboard} snippet placeholder.
+    var clipboardText: String? { pb.string(forType: .string) }
+
+    private func update(_ id: UUID, _ change: (inout ClipItem) -> Void) {
+        guard let i = items.firstIndex(where: { $0.id == id }) else { return }
+        change(&items[i])
+        items[i].modified = Date()
+        save()
+    }
+
+    func togglePin(_ item: ClipItem) { update(item.id) { $0.pinned.toggle() }; trim() }
+    func toggleLock(_ item: ClipItem) { update(item.id) { $0.locked.toggle() } }
+    func setList(_ item: ClipItem, _ name: String?) { update(item.id) { $0.list = name } }
+
+    func addList(_ name: String) {
+        let n = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !n.isEmpty, !lists.contains(n) else { return }
+        lists.append(n); lists.sort { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+        save()
+    }
+
+    func removeList(_ name: String) {
+        lists.removeAll { $0 == name }
+        for i in items.indices where items[i].list == name { items[i].list = nil; items[i].modified = Date() }
+        save()
     }
 
     func delete(_ item: ClipItem) {
         items.removeAll { $0.id == item.id }
+        deleted[item.id.uuidString] = Date()
         removeFileIfUnused(item)
         save()
     }
@@ -140,7 +329,23 @@ final class ClipStore: ObservableObject {
     func clearUnpinned() {
         let removed = items.filter { !$0.pinned }
         items.removeAll { !$0.pinned }
+        removed.forEach { deleted[$0.id.uuidString] = Date() }
         removed.forEach(removeFileIfUnused)
+        save()
+    }
+
+    // MARK: Snippets
+
+    func saveSnippet(_ s: Snippet) {
+        var s = s; s.modified = Date()
+        if let i = snippets.firstIndex(where: { $0.id == s.id }) { snippets[i] = s } else { snippets.append(s) }
+        snippets.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        save()
+    }
+
+    func deleteSnippet(_ s: Snippet) {
+        snippets.removeAll { $0.id == s.id }
+        deleted[s.id.uuidString] = Date()
         save()
     }
 
@@ -152,13 +357,13 @@ final class ClipStore: ObservableObject {
         return img
     }
 
-    /// Pinned items never count against the limit; the oldest unpinned ones drop off.
+    /// Pinned and filed items never count against the limit; the oldest loose ones drop off.
     private func trim() {
         var unpinnedSeen = 0
         var kept: [ClipItem] = []
         var dropped: [ClipItem] = []
         for item in items {
-            if item.pinned { kept.append(item); continue }
+            if item.pinned || item.list != nil || item.locked { kept.append(item); continue }
             unpinnedSeen += 1
             if unpinnedSeen <= limit { kept.append(item) } else { dropped.append(item) }
         }
@@ -173,15 +378,167 @@ final class ClipStore: ObservableObject {
         thumbs.removeObject(forKey: name as NSString)
     }
 
+    private struct Meta: Codable { var lists: [String] = []; var deleted: [String: Date] = [:] }
+
     private func load() {
-        guard let data = try? Data(contentsOf: fileURL),
-              let decoded = try? JSONDecoder().decode([ClipItem].self, from: data) else { return }
-        items = decoded
+        if let data = try? Data(contentsOf: fileURL),
+           let decoded = try? JSONDecoder().decode([ClipItem].self, from: data) { items = decoded }
+        if let data = try? Data(contentsOf: snippetsURL),
+           let decoded = try? JSONDecoder().decode([Snippet].self, from: data) { snippets = decoded }
+        if let data = try? Data(contentsOf: metaURL),
+           let meta = try? JSONDecoder().decode(Meta.self, from: data) { lists = meta.lists; deleted = meta.deleted }
     }
 
     private func save() {
-        guard let data = try? JSONEncoder().encode(items) else { return }
-        try? data.write(to: fileURL, options: .atomic)
+        // Keep deletion records for 60 days; that is long enough for every synced device to see them.
+        let cutoff = Date().addingTimeInterval(-60 * 86400)
+        deleted = deleted.filter { $0.value > cutoff }
+        if let data = try? JSONEncoder().encode(items) { try? data.write(to: fileURL, options: .atomic) }
+        if let data = try? JSONEncoder().encode(snippets) { try? data.write(to: snippetsURL, options: .atomic) }
+        if let data = try? JSONEncoder().encode(Meta(lists: lists, deleted: deleted)) { try? data.write(to: metaURL, options: .atomic) }
+        scheduleSyncWrite()
+    }
+
+    // MARK: Backup
+
+    func makeArchive(embedImages: Bool) -> Archive {
+        var images: [String: Data]? = nil
+        if embedImages {
+            images = [:]
+            for name in Set(items.compactMap(\.imageFile)) {
+                images?[name] = try? Data(contentsOf: imagesDir.appendingPathComponent(name))
+            }
+        }
+        return Archive(device: device, written: Date(), items: items, snippets: snippets, lists: lists, deleted: deleted, images: images)
+    }
+
+    func exportBackup(to url: URL) throws {
+        try Archive.encoder.encode(makeArchive(embedImages: true)).write(to: url, options: .atomic)
+    }
+
+    /// Plain text of every unlocked text clip, newest first, separated by a blank line.
+    func exportText(to url: URL) throws {
+        let text = items.filter { $0.kind == .text && !$0.locked }.compactMap(\.text).joined(separator: "\n\n")
+        try text.write(to: url, atomically: true, encoding: .utf8)
+    }
+
+    /// Adds everything from a backup to the current history. Nothing already here is removed.
+    @discardableResult
+    func importBackup(from url: URL) throws -> Int {
+        let archive = try Archive.decoder.decode(Archive.self, from: Data(contentsOf: url))
+        let before = items.count + snippets.count
+        // Restoring brings back items deleted since the backup was made.
+        for id in archive.items.map(\.id) + archive.snippets.map(\.id) { deleted[id.uuidString] = nil }
+        merge(archive, imagesFrom: nil, applyDeletions: false)
+        return items.count + snippets.count - before
+    }
+
+    // MARK: Sync through a shared folder
+
+    private var syncFile: URL? { syncFolder?.appendingPathComponent("ClipboardHistory/sync.json") }
+    private var syncImages: URL? { syncFolder?.appendingPathComponent("ClipboardHistory/images", isDirectory: true) }
+
+    func startSync(_ folder: URL) {
+        syncFolder = folder
+        UserDefaults.standard.set(folder.path, forKey: "syncFolder")
+        if let syncImages { try? FileManager.default.createDirectory(at: syncImages, withIntermediateDirectories: true) }
+        readSync(force: true)
+        writeSync()
+        syncTimer?.invalidate()
+        syncTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.readSync(force: false) }
+        }
+    }
+
+    func stopSync() {
+        syncTimer?.invalidate(); syncTimer = nil
+        syncFolder = nil; lastSync = nil
+        UserDefaults.standard.removeObject(forKey: "syncFolder")
+    }
+
+    private func scheduleSyncWrite() {
+        guard syncFolder != nil else { return }
+        syncWrite?.cancel()
+        let work = DispatchWorkItem { [weak self] in MainActor.assumeIsolated { self?.writeSync() } }
+        syncWrite = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
+    }
+
+    private func readSync(force: Bool) {
+        guard let syncFile, let syncImages,
+              let data = try? Data(contentsOf: syncFile),
+              let remote = try? Archive.decoder.decode(Archive.self, from: data) else { return }
+        // Skip our own last write, and anything not newer than what we already merged.
+        if !force, let lastSyncWritten, remote.written <= lastSyncWritten { return }
+        if remote.device == device && !force { return }
+        merge(remote, imagesFrom: syncImages, applyDeletions: true)
+        lastSync = Date()
+    }
+
+    private func writeSync() {
+        guard let syncFile, let syncImages else { return }
+        // Merge whatever another device wrote first, so its changes are not overwritten.
+        if let data = try? Data(contentsOf: syncFile), let remote = try? Archive.decoder.decode(Archive.self, from: data),
+           remote.device != device {
+            mergeQuietly(remote, imagesFrom: syncImages)
+        }
+        for name in Set(items.compactMap(\.imageFile)) {
+            let dest = syncImages.appendingPathComponent(name)
+            if !FileManager.default.fileExists(atPath: dest.path) {
+                try? FileManager.default.copyItem(at: imagesDir.appendingPathComponent(name), to: dest)
+            }
+        }
+        let archive = makeArchive(embedImages: false)
+        guard let data = try? Archive.encoder.encode(archive) else { return }
+        try? data.write(to: syncFile, options: .atomic)
+        lastSyncWritten = archive.written
+        lastSync = Date()
+    }
+
+    private func mergeQuietly(_ remote: Archive, imagesFrom: URL) {
+        let saved = syncFolder; syncFolder = nil // don't schedule another write from inside a write
+        merge(remote, imagesFrom: imagesFrom, applyDeletions: true)
+        syncFolder = saved
+    }
+
+    /// Union of two histories. For an item on both sides, the most recently changed copy wins.
+    private func merge(_ remote: Archive, imagesFrom: URL?, applyDeletions: Bool) {
+        if applyDeletions {
+            for (id, when) in remote.deleted where (deleted[id] ?? .distantPast) < when { deleted[id] = when }
+        }
+        var byID = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0) })
+        for r in remote.items {
+            if deleted[r.id.uuidString] != nil { continue }
+            if let mine = byID[r.id] {
+                if r.modified > mine.modified { byID[r.id] = r }
+                continue
+            }
+            // The same text or picture copied on two devices is one clip, not two.
+            if items.contains(where: { ($0.kind == .text && $0.text == r.text && r.kind == .text) || ($0.imageFile != nil && $0.imageFile == r.imageFile) }) { continue }
+            if let name = r.imageFile {
+                let local = imagesDir.appendingPathComponent(name)
+                if !FileManager.default.fileExists(atPath: local.path) {
+                    if let data = remote.images?[name] { try? data.write(to: local) }
+                    else if let from = imagesFrom { try? FileManager.default.copyItem(at: from.appendingPathComponent(name), to: local) }
+                }
+                if !FileManager.default.fileExists(atPath: local.path) { continue }
+            }
+            byID[r.id] = r
+        }
+        let removed = items.filter { deleted[$0.id.uuidString] != nil }
+        items = byID.values.filter { deleted[$0.id.uuidString] == nil }.sorted { $0.date > $1.date }
+        removed.forEach(removeFileIfUnused)
+
+        var snipByID = Dictionary(uniqueKeysWithValues: snippets.map { ($0.id, $0) })
+        for r in remote.snippets where deleted[r.id.uuidString] == nil {
+            if let mine = snipByID[r.id], mine.modified >= r.modified { continue }
+            snipByID[r.id] = r
+        }
+        snippets = snipByID.values.filter { deleted[$0.id.uuidString] == nil }
+            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        lists = Array(Set(lists + remote.lists + items.compactMap(\.list))).sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+        trim(); save()
+        readMissingOCR()
     }
 }
 
@@ -225,10 +582,30 @@ final class Settings: ObservableObject {
 
 // MARK: - Panel state (search + keyboard selection)
 
+enum Tab: Hashable { case history, snippets }
+enum Filter: Hashable {
+    case all, pinned, images, secret, list(String)
+    var title: String {
+        switch self {
+        case .all: "All"
+        case .pinned: "Pinned"
+        case .images: "Images"
+        case .secret: "Private"
+        case .list(let n): n
+        }
+    }
+}
+
 @MainActor
 final class Panel: ObservableObject {
     @Published var query = "" { didSet { selected = 0 } }
     @Published var selected = 0
+    @Published var tab: Tab = .history { didSet { selected = 0 } }
+    @Published var filter: Filter = .all { didSet { selected = 0 } }
+    /// Private items show their content after Touch ID or password, until the panel closes.
+    @Published var unlocked = false
+    /// The snippet being written or edited, shown in place of the list.
+    @Published var editing: Snippet?
     /// One clock for every row, so all "… ago" labels are worked out from the same moment.
     @Published private(set) var now = Date()
     let store: ClipStore
@@ -244,23 +621,61 @@ final class Panel: ObservableObject {
     /// Pinned items first, then everything else — each group strictly newest first.
     var visible: [ClipItem] {
         let q = query.trimmingCharacters(in: .whitespaces).lowercased()
-        let matched = (q.isEmpty ? store.items : store.items.filter { ($0.text ?? "").lowercased().contains(q) })
+        let inFilter: [ClipItem] = store.items.filter {
+            switch filter {
+            case .all: true
+            case .pinned: $0.pinned
+            case .images: $0.kind == .image
+            case .secret: $0.locked
+            case .list(let n): $0.list == n
+            }
+        }
+        let matched = (q.isEmpty ? inFilter : inFilter.filter { $0.searchText(unlocked: unlocked).contains(q) })
             .sorted { $0.date > $1.date }
         return matched.filter(\.pinned) + matched.filter { !$0.pinned }
     }
 
+    var visibleSnippets: [Snippet] {
+        let q = query.trimmingCharacters(in: .whitespaces).lowercased()
+        return q.isEmpty ? store.snippets : store.snippets.filter { ($0.name + " " + $0.text).lowercased().contains(q) }
+    }
+
+    private var count: Int { tab == .history ? visible.count : visibleSnippets.count }
+
     var selectedItem: ClipItem? {
         let v = visible
-        return v.indices.contains(selected) ? v[selected] : nil
+        return tab == .history && v.indices.contains(selected) ? v[selected] : nil
+    }
+
+    var selectedSnippet: Snippet? {
+        let v = visibleSnippets
+        return tab == .snippets && v.indices.contains(selected) ? v[selected] : nil
     }
 
     func move(_ delta: Int) {
-        let count = visible.count
         guard count > 0 else { return }
         selected = max(0, min(count - 1, selected + delta))
     }
 
-    func reset() { query = ""; selected = 0; now = Date() }
+    func reset() { query = ""; selected = 0; now = Date(); unlocked = false; editing = nil }
+}
+
+/// Everything the panel asks the app to do. Kept in one place so the views stay simple.
+@MainActor
+struct Actions {
+    var pick: (ClipItem) -> Void
+    var pickSnippet: (Snippet) -> Void
+    var copyAll: ([ClipItem]) -> Void
+    var copyText: (String) -> Void
+    var open: (URL) -> Void
+    var clear: () -> Void
+    var unlock: () -> Void
+    var newList: (ClipItem?) -> Void
+    var exportBackup: () -> Void
+    var importBackup: () -> Void
+    var exportText: () -> Void
+    var chooseSync: () -> Void
+    var stopSync: () -> Void
 }
 
 // MARK: - Views
@@ -269,104 +684,213 @@ struct HistoryView: View {
     @ObservedObject var store: ClipStore
     @ObservedObject var panel: Panel
     @ObservedObject var settings: Settings
-    var onPick: (ClipItem) -> Void
-    var onCopyAll: ([ClipItem]) -> Void
-    var onClear: () -> Void
+    var actions: Actions
     @FocusState private var searchFocused: Bool
 
     var body: some View {
-        let visible = panel.visible
         VStack(spacing: 0) {
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField("Search clipboard history", text: $panel.query)
-                    .textFieldStyle(.plain)
-                    .focused($searchFocused)
-                if !panel.query.isEmpty {
-                    Button { panel.query = "" } label: { Image(systemName: "xmark.circle.fill") }
-                        .buttonStyle(.plain).foregroundStyle(.secondary)
-                }
-                Button { onCopyAll(visible) } label: {
-                    Label(panel.query.isEmpty ? "Copy All" : "Copy \(visible.count)", systemImage: "doc.on.doc")
-                        .font(.caption)
-                }
-                .buttonStyle(.bordered).controlSize(.small)
-                .disabled(visible.isEmpty)
-                .help(panel.query.isEmpty ? "Copy every item (⇧⌘C)" : "Copy the matching items (⇧⌘C)")
-            }
-            .padding(.horizontal, 12).padding(.vertical, 10)
-
-            Divider()
-
-            if visible.isEmpty {
-                VStack(spacing: 8) {
-                    Image(systemName: store.items.isEmpty ? "doc.on.clipboard" : "magnifyingglass")
-                        .font(.system(size: 28)).foregroundStyle(.tertiary)
-                    Text(store.items.isEmpty ? "Copy something and it will show up here." : "No matches")
-                        .foregroundStyle(.secondary)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if let draft = panel.editing {
+                SnippetEditor(draft: draft, onSave: { store.saveSnippet($0); panel.editing = nil; panel.tab = .snippets },
+                              onCancel: { panel.editing = nil })
             } else {
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        LazyVStack(spacing: 2) {
-                            let pinnedCount = visible.filter(\.pinned).count
-                            ForEach(Array(visible.enumerated()), id: \.element.id) { index, item in
-                                if pinnedCount > 0 && (index == 0 || index == pinnedCount) {
-                                    Text(index == 0 ? "Pinned" : "Recent")
-                                        .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                        .padding(.horizontal, 8).padding(.top, index == 0 ? 2 : 8)
-                                }
-                                ClipRow(item: item, index: index, store: store, isSelected: index == panel.selected,
-                                        now: panel.now, onCopy: { onPick(item) })
-                                    .id(item.id)
-                                    .onTapGesture { onPick(item) }
-                                    .onHover { if $0 { panel.selected = index } }
-                            }
-                        }
-                        .padding(6)
-                    }
-                    .onChange(of: panel.selected) { _, new in
-                        if visible.indices.contains(new) { proxy.scrollTo(visible[new].id) }
-                    }
-                }
+                searchBar
+                tabBar
+                Divider()
+                if panel.tab == .history { historyList } else { snippetList }
+                Divider()
+                footer
             }
-
-            Divider()
-
-            HStack {
-                Text("\(store.unpinnedCount) of \(store.limit)")
-                    .font(.caption).foregroundStyle(.secondary)
-                if store.paused {
-                    Label("Paused", systemImage: "pause.circle.fill")
-                        .font(.caption).foregroundStyle(.orange)
-                }
-                Spacer()
-                Text("↩ paste  ⌘1–9 quick pick")
-                    .font(.caption2).foregroundStyle(.tertiary)
-                Menu {
-                    Picker("Keep last", selection: $store.limit) {
-                        ForEach(ClipStore.limits, id: \.self) { Text("\($0) items").tag($0) }
-                    }
-                    Toggle("Paste automatically after picking", isOn: $settings.autoPaste)
-                    Toggle("Launch at login", isOn: $settings.launchAtLogin)
-                    Toggle("Pause recording", isOn: $store.paused)
-                    Divider()
-                    Button("Clear history (keeps pinned)…", action: onClear)
-                    Divider()
-                    Button("Quit Clipboard History") { NSApp.terminate(nil) }
-                } label: {
-                    Image(systemName: "gearshape")
-                }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
-            }
-            .padding(.horizontal, 12).padding(.vertical, 8)
         }
         .frame(width: 380, height: 480)
         .onAppear { searchFocused = true }
+    }
+
+    private var searchBar: some View {
+        let visible = panel.visible
+        return HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+            TextField(panel.tab == .history ? "Search clipboard history" : "Search snippets", text: $panel.query)
+                .textFieldStyle(.plain)
+                .focused($searchFocused)
+            if !panel.query.isEmpty {
+                Button { panel.query = "" } label: { Image(systemName: "xmark.circle.fill") }
+                    .buttonStyle(.plain).foregroundStyle(.secondary)
+            }
+            if panel.tab == .history {
+                Button { actions.copyAll(visible) } label: {
+                    Label(panel.query.isEmpty && panel.filter == .all ? "Copy All" : "Copy \(visible.filter { !$0.locked }.count)", systemImage: "doc.on.doc")
+                        .font(.caption)
+                }
+                .buttonStyle(.bordered).controlSize(.small)
+                .disabled(visible.allSatisfy(\.locked))
+                .help("Copy every item shown (⇧⌘C). Private items are left out.")
+            } else {
+                Button { panel.editing = Snippet(name: "", text: "") } label: { Label("New", systemImage: "plus").font(.caption) }
+                    .buttonStyle(.bordered).controlSize(.small)
+                    .help("New snippet (⌘N)")
+            }
+        }
+        .padding(.horizontal, 12).padding(.top, 10).padding(.bottom, 6)
+    }
+
+    private var tabBar: some View {
+        HStack(spacing: 8) {
+            Picker("", selection: $panel.tab) {
+                Text("History").tag(Tab.history)
+                Text("Snippets").tag(Tab.snippets)
+            }
+            .pickerStyle(.segmented).labelsHidden().fixedSize()
+            Spacer()
+            if panel.tab == .history {
+                Menu {
+                    Picker("Show", selection: $panel.filter) {
+                        Text("All").tag(Filter.all)
+                        Text("Pinned").tag(Filter.pinned)
+                        Text("Images").tag(Filter.images)
+                        Text("Private").tag(Filter.secret)
+                    }
+                    .pickerStyle(.inline)
+                    if !store.lists.isEmpty {
+                        Section("Lists") {
+                            ForEach(store.lists, id: \.self) { n in
+                                Button { panel.filter = .list(n) } label: {
+                                    if panel.filter == .list(n) { Label(n, systemImage: "checkmark") } else { Text(n) }
+                                }
+                            }
+                        }
+                    }
+                    Divider()
+                    Button("New list…") { actions.newList(nil) }
+                    if case .list(let n) = panel.filter {
+                        Button("Delete list “\(n)” (keeps its items)") { store.removeList(n); panel.filter = .all }
+                    }
+                } label: {
+                    Label(panel.filter.title, systemImage: "line.3.horizontal.decrease.circle").font(.caption)
+                }
+                .menuStyle(.borderlessButton).fixedSize()
+                if store.items.contains(where: \.locked) {
+                    Button { panel.unlocked ? (panel.unlocked = false) : actions.unlock() } label: {
+                        Image(systemName: panel.unlocked ? "lock.open" : "lock")
+                    }
+                    .buttonStyle(.borderless)
+                    .help(panel.unlocked ? "Hide private items" : "Show private items (Touch ID or password)")
+                }
+            }
+        }
+        .padding(.horizontal, 12).padding(.bottom, 8)
+    }
+
+    @ViewBuilder private var historyList: some View {
+        let visible = panel.visible
+        if visible.isEmpty {
+            EmptyNote(icon: store.items.isEmpty ? "doc.on.clipboard" : "magnifyingglass",
+                      text: store.items.isEmpty ? "Copy something and it will show up here." : "No matches")
+        } else {
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(spacing: 2) {
+                        let pinnedCount = visible.filter(\.pinned).count
+                        ForEach(Array(visible.enumerated()), id: \.element.id) { index, item in
+                            if pinnedCount > 0 && (index == 0 || index == pinnedCount) {
+                                Text(index == 0 ? "Pinned" : "Recent")
+                                    .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.horizontal, 8).padding(.top, index == 0 ? 2 : 8)
+                            }
+                            ClipRow(item: item, index: index, store: store, isSelected: index == panel.selected,
+                                    now: panel.now, revealed: panel.unlocked, actions: actions,
+                                    onSnippet: { panel.editing = Snippet(name: String(($0.text ?? "").prefix(30)), text: $0.text ?? "") })
+                                .id(item.id)
+                                .onTapGesture { actions.pick(item) }
+                                .onHover { if $0 { panel.selected = index } }
+                        }
+                    }
+                    .padding(6)
+                }
+                .onChange(of: panel.selected) { _, new in
+                    if visible.indices.contains(new) { proxy.scrollTo(visible[new].id) }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var snippetList: some View {
+        let list = panel.visibleSnippets
+        if list.isEmpty {
+            EmptyNote(icon: "text.badge.plus",
+                      text: store.snippets.isEmpty ? "Save text you type often.\nPlaceholders: \(Snippet.placeholderHelp)" : "No matches")
+        } else {
+            ScrollView {
+                LazyVStack(spacing: 2) {
+                    ForEach(Array(list.enumerated()), id: \.element.id) { index, snip in
+                        SnippetRow(snippet: snip, index: index, isSelected: index == panel.selected,
+                                   onEdit: { panel.editing = snip }, onDelete: { store.deleteSnippet(snip) })
+                            .onTapGesture { actions.pickSnippet(snip) }
+                            .onHover { if $0 { panel.selected = index } }
+                    }
+                }
+                .padding(6)
+            }
+        }
+    }
+
+    private var footer: some View {
+        HStack {
+            Text("\(store.unpinnedCount) of \(store.limit)")
+                .font(.caption).foregroundStyle(.secondary)
+            if store.paused {
+                Label("Paused", systemImage: "pause.circle.fill")
+                    .font(.caption).foregroundStyle(.orange)
+            }
+            if store.syncFolder != nil {
+                Image(systemName: "arrow.triangle.2.circlepath").font(.caption).foregroundStyle(.secondary)
+                    .help(store.lastSync.map { "Synced \(ClipRow.ago($0, now: panel.now))" } ?? "Sync on")
+            }
+            Spacer()
+            Text("↩ paste  ⌘1–9 quick pick")
+                .font(.caption2).foregroundStyle(.tertiary)
+            Menu {
+                Picker("Keep last", selection: $store.limit) {
+                    ForEach(ClipStore.limits, id: \.self) { Text("\($0) items").tag($0) }
+                }
+                Toggle("Paste automatically after picking", isOn: $settings.autoPaste)
+                Toggle("Launch at login", isOn: $settings.launchAtLogin)
+                Toggle("Pause recording", isOn: $store.paused)
+                Divider()
+                if let folder = store.syncFolder {
+                    Button("Sync folder: \(folder.lastPathComponent)") {}.disabled(true)
+                    Button("Stop syncing", action: actions.stopSync)
+                } else {
+                    Button("Sync through a folder (iCloud Drive, Dropbox)…", action: actions.chooseSync)
+                }
+                Button("Back up history…", action: actions.exportBackup)
+                Button("Restore from backup…", action: actions.importBackup)
+                Button("Export text…", action: actions.exportText)
+                Divider()
+                Button("Clear history (keeps pinned, lists, private)…", action: actions.clear)
+                Divider()
+                Button("Quit Clipboard History") { NSApp.terminate(nil) }
+            } label: {
+                Image(systemName: "gearshape")
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+        }
+        .padding(.horizontal, 12).padding(.vertical, 8)
+    }
+}
+
+struct EmptyNote: View {
+    let icon: String
+    let text: String
+    var body: some View {
+        VStack(spacing: 8) {
+            Image(systemName: icon).font(.system(size: 28)).foregroundStyle(.tertiary)
+            Text(text).foregroundStyle(.secondary).multilineTextAlignment(.center).font(.callout)
+        }
+        .padding(20)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
@@ -376,7 +900,9 @@ struct ClipRow: View {
     @ObservedObject var store: ClipStore
     let isSelected: Bool
     let now: Date
-    var onCopy: () -> Void
+    let revealed: Bool
+    let actions: Actions
+    var onSnippet: (ClipItem) -> Void
     @State private var hovering = false
 
     private static let dayFormat: DateFormatter = {
@@ -397,25 +923,35 @@ struct ClipRow: View {
         }
     }
 
+    private var hidden: Bool { item.locked && !revealed }
+    private var smart: SmartAction? { hidden || item.kind != .text ? nil : SmartAction.find(in: item.text ?? "") }
+
     var body: some View {
         HStack(alignment: .center, spacing: 10) {
             preview
             Spacer(minLength: 4)
             if hovering {
-                Button(action: onCopy) { Image(systemName: "doc.on.doc") }
+                if let smart {
+                    Button { actions.open(smart.url) } label: { Image(systemName: smart.icon) }
+                        .buttonStyle(.borderless).help(smart.label)
+                }
+                Button { actions.pick(item) } label: { Image(systemName: "doc.on.doc") }
                     .buttonStyle(.borderless).help("Copy")
                 Button { store.togglePin(item) } label: {
                     Image(systemName: item.pinned ? "pin.slash" : "pin")
                 }
                 .buttonStyle(.borderless).help(item.pinned ? "Unpin" : "Pin")
-                Button { store.delete(item) } label: { Image(systemName: "trash") }
-                    .buttonStyle(.borderless).help("Delete")
+                Menu { menuItems } label: { Image(systemName: "ellipsis.circle") }
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                    .help("More")
             } else {
                 VStack(alignment: .trailing, spacing: 2) {
                     if index < 9 {
                         Text("⌘\(index + 1)").font(.caption2.monospaced()).foregroundStyle(.tertiary)
                     }
                     HStack(spacing: 3) {
+                        if item.locked { Image(systemName: "lock.fill").font(.caption2).foregroundStyle(.secondary) }
+                        if item.list != nil { Image(systemName: "folder.fill").font(.caption2).foregroundStyle(.secondary) }
                         if item.pinned { Image(systemName: "pin.fill").font(.caption2).foregroundStyle(.orange) }
                         Text(Self.ago(item.date, now: now))
                             .font(.caption2).foregroundStyle(.secondary)
@@ -430,32 +966,68 @@ struct ClipRow: View {
         )
         .contentShape(Rectangle())
         .onHover { hovering = $0 }
+        .contextMenu { menuItems }
+    }
+
+    @ViewBuilder private var menuItems: some View {
+        Button("Copy") { actions.pick(item) }
+        if let smart { Button(smart.label) { actions.open(smart.url) } }
+        if item.kind == .image, let text = item.ocr, !hidden {
+            Button("Copy text from image") { actions.copyText(text) }
+        }
+        if item.kind == .text, !hidden { Button("Save as snippet…") { onSnippet(item) } }
+        Menu("Move to list") {
+            Button("None") { store.setList(item, nil) }.disabled(item.list == nil)
+            ForEach(store.lists, id: \.self) { n in
+                Button(n) { store.setList(item, n) }.disabled(item.list == n)
+            }
+            Divider()
+            Button("New list…") { actions.newList(item) }
+        }
+        Button(item.pinned ? "Unpin" : "Pin") { store.togglePin(item) }
+        Button(item.locked ? "Make not private" : "Make private") { store.toggleLock(item) }
+        Divider()
+        Button("Delete", role: .destructive) { store.delete(item) }
     }
 
     @ViewBuilder private var preview: some View {
-        switch item.kind {
-        case .text:
-            Text(collapsed(item.text ?? ""))
-                .font(.system(size: 12.5))
-                .lineLimit(2)
-                .truncationMode(.tail)
-                .frame(maxWidth: .infinity, alignment: .leading)
-        case .image:
-            HStack(spacing: 8) {
-                if let img = store.image(for: item) {
-                    // Size the frame to the image itself so it sits flush left, in line with text rows.
-                    let fit = min(120 / max(img.size.width, 1), 48 / max(img.size.height, 1))
-                    Image(nsImage: img).resizable().aspectRatio(contentMode: .fit)
-                        .frame(width: max(img.size.width * fit, 12), height: max(img.size.height * fit, 12))
-                        .clipShape(RoundedRectangle(cornerRadius: 4))
-                        .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(.quaternary))
-                    Text("\(Int(img.size.width))×\(Int(img.size.height))")
-                        .font(.caption).foregroundStyle(.secondary)
-                } else {
-                    Label("Image", systemImage: "photo").foregroundStyle(.secondary)
-                }
+        if hidden {
+            HStack(spacing: 6) {
+                Image(systemName: "lock.fill").foregroundStyle(.secondary)
+                Text(item.kind == .image ? "Private image" : "Private • " + String(repeating: "•", count: 8))
+                    .font(.system(size: 12.5)).foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            switch item.kind {
+            case .text:
+                Text(collapsed(item.text ?? ""))
+                    .font(.system(size: 12.5))
+                    .lineLimit(2)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            case .image:
+                HStack(spacing: 8) {
+                    if let img = store.image(for: item) {
+                        // Size the frame to the image itself so it sits flush left, in line with text rows.
+                        let fit = min(120 / max(img.size.width, 1), 48 / max(img.size.height, 1))
+                        Image(nsImage: img).resizable().aspectRatio(contentMode: .fit)
+                            .frame(width: max(img.size.width * fit, 12), height: max(img.size.height * fit, 12))
+                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                            .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(.quaternary))
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("\(Int(img.size.width))×\(Int(img.size.height))")
+                                .font(.caption).foregroundStyle(.secondary)
+                            if let ocr = item.ocr {
+                                Text(collapsed(ocr)).font(.caption2).foregroundStyle(.tertiary).lineLimit(2)
+                            }
+                        }
+                    } else {
+                        Label("Image", systemImage: "photo").foregroundStyle(.secondary)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
         }
     }
 
@@ -464,6 +1036,75 @@ struct ClipRow: View {
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
             .joined(separator: " ↵ ")
+    }
+}
+
+struct SnippetRow: View {
+    let snippet: Snippet
+    let index: Int
+    let isSelected: Bool
+    var onEdit: () -> Void
+    var onDelete: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(snippet.name.isEmpty ? "Untitled" : snippet.name).font(.system(size: 12.5, weight: .medium))
+                Text(snippet.text.split(whereSeparator: \.isNewline).joined(separator: " ↵ "))
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if hovering {
+                Button(action: onEdit) { Image(systemName: "pencil") }.buttonStyle(.borderless).help("Edit")
+                Button(action: onDelete) { Image(systemName: "trash") }.buttonStyle(.borderless).help("Delete")
+            } else if index < 9 {
+                Text("⌘\(index + 1)").font(.caption2.monospaced()).foregroundStyle(.tertiary)
+            }
+        }
+        .padding(.horizontal, 8).padding(.vertical, 7)
+        .background(RoundedRectangle(cornerRadius: 6).fill(isSelected ? Color.accentColor.opacity(0.18) : Color.clear))
+        .contentShape(Rectangle())
+        .onHover { hovering = $0 }
+        .contextMenu {
+            Button("Edit…", action: onEdit)
+            Button("Delete", role: .destructive, action: onDelete)
+        }
+    }
+}
+
+struct SnippetEditor: View {
+    @State var draft: Snippet
+    var onSave: (Snippet) -> Void
+    var onCancel: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(draft.name.isEmpty && draft.text.isEmpty ? "New snippet" : "Edit snippet").font(.headline)
+            TextField("Name", text: $draft.name).textFieldStyle(.roundedBorder)
+            TextEditor(text: $draft.text)
+                .font(.system(size: 12.5))
+                .scrollContentBackground(.hidden)
+                .padding(4)
+                .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .textBackgroundColor)))
+                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.quaternary))
+            Text("Filled in when you paste: \(Snippet.placeholderHelp)")
+                .font(.caption).foregroundStyle(.secondary)
+            if !draft.text.isEmpty {
+                Text("Preview: " + draft.expanded(clipboard: "(clipboard)"))
+                    .font(.caption).foregroundStyle(.tertiary).lineLimit(3)
+            }
+            HStack {
+                Spacer()
+                Button("Cancel", action: onCancel).keyboardShortcut(.cancelAction)
+                Button("Save") { onSave(draft) }
+                    .keyboardShortcut("s", modifiers: .command)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 }
 
@@ -537,10 +1178,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         popover.behavior = .transient
         popover.animates = false
         let host = NSHostingController(rootView: HistoryView(
-            store: store, panel: panel, settings: settings,
-            onPick: { [weak self] in self?.pick($0) },
-            onCopyAll: { [weak self] in self?.copyAll($0) },
-            onClear: { [weak self] in self?.confirmClear() }
+            store: store, panel: panel, settings: settings, actions: makeActions()
         ))
         // Fixed size: if SwiftUI resizes the popover after it opens, it grows upward behind the menu bar.
         host.sizingOptions = []
@@ -555,9 +1193,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         store.onRecord = { [weak self] in self?.pulseIcon() }
 
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, self.popover.isShown else { return event }
+            guard let self, self.popover.isShown, self.panel.editing == nil else { return event }
             return self.handleKey(event) ? nil : event
         }
+    }
+
+    private func makeActions() -> Actions {
+        Actions(
+            pick: { [weak self] in self?.pick($0) },
+            pickSnippet: { [weak self] in self?.pickSnippet($0) },
+            copyAll: { [weak self] in self?.copyAll($0) },
+            copyText: { [weak self] in self?.store.copyText($0); self?.closeAndReturn() },
+            open: { [weak self] url in self?.popover.performClose(nil); NSWorkspace.shared.open(url) },
+            clear: { [weak self] in self?.confirmClear() },
+            unlock: { [weak self] in self?.authenticate("show your private clipboard items") { self?.panel.unlocked = true; self?.reopen() } },
+            newList: { [weak self] in self?.newList(for: $0) },
+            exportBackup: { [weak self] in self?.exportBackup() },
+            importBackup: { [weak self] in self?.importBackup() },
+            exportText: { [weak self] in self?.exportText() },
+            chooseSync: { [weak self] in self?.chooseSync() },
+            stopSync: { [weak self] in self?.store.stopSync() }
+        )
     }
 
     /// Brief dip-and-return of the menu bar icon to show a copy was saved.
@@ -583,8 +1239,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             popover.performClose(nil)
             return
         }
-        guard let button = statusItem.button else { return }
         panel.reset()
+        reopen()
+    }
+
+    /// Shows the popover without resetting search, tab or unlock state.
+    private func reopen() {
+        guard let button = statusItem.button, !popover.isShown else { return }
         NSApp.activate(ignoringOtherApps: true)
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         popover.contentViewController?.view.window?.makeKey()
@@ -615,22 +1276,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case kVK_DownArrow: panel.move(1); return true
         case kVK_UpArrow: panel.move(-1); return true
         case kVK_Return, kVK_ANSI_KeypadEnter:
-            if let item = panel.selectedItem { pick(item) }
+            if let item = panel.selectedItem { pick(item) } else if let s = panel.selectedSnippet { pickSnippet(s) }
             return true
         case kVK_Escape: popover.performClose(nil); return true
+        case kVK_Tab:
+            panel.tab = panel.tab == .history ? .snippets : .history
+            return true
         case kVK_Delete where cmd:
             if let item = panel.selectedItem { store.delete(item); panel.move(0) }
+            else if let s = panel.selectedSnippet { store.deleteSnippet(s); panel.move(0) }
             return true
         case kVK_ANSI_C where cmd && event.modifierFlags.contains(.shift):
-            copyAll(panel.visible)
+            if panel.tab == .history { copyAll(panel.visible) }
             return true
         case kVK_ANSI_P where cmd:
             if let item = panel.selectedItem { store.togglePin(item) }
             return true
+        case kVK_ANSI_L where cmd:
+            if let item = panel.selectedItem { store.toggleLock(item) }
+            return true
+        case kVK_ANSI_N where cmd:
+            panel.editing = Snippet(name: "", text: "")
+            return true
         default:
             if cmd, let c = event.charactersIgnoringModifiers, let n = Int(c), (1...9).contains(n) {
-                let v = panel.visible
-                if v.indices.contains(n - 1) { pick(v[n - 1]) }
+                if panel.tab == .history {
+                    let v = panel.visible
+                    if v.indices.contains(n - 1) { pick(v[n - 1]) }
+                } else {
+                    let v = panel.visibleSnippets
+                    if v.indices.contains(n - 1) { pickSnippet(v[n - 1]) }
+                }
                 return true
             }
             return false
@@ -645,9 +1321,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func pick(_ item: ClipItem) {
+        if item.locked && !panel.unlocked {
+            authenticate("copy a private clipboard item") { [weak self] in
+                self?.store.copy(item)
+                self?.closeAndReturn()
+            }
+            return
+        }
         store.copy(item)
+        closeAndReturn()
+    }
+
+    private func pickSnippet(_ s: Snippet) {
+        store.copyText(s.expanded(clipboard: store.clipboardText))
+        closeAndReturn()
+    }
+
+    /// Closes the panel, hands focus back to the app the user was in and pastes if that option is on.
+    private func closeAndReturn() {
         popover.performClose(nil)
-        NSApp.hide(nil) // hand focus back to the app the user was in
+        NSApp.hide(nil)
         guard settings.autoPaste, AXIsProcessTrusted() else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
             let src = CGEventSource(stateID: .combinedSessionState)
@@ -660,12 +1353,114 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func confirmClear() {
+    /// Touch ID, or the Mac password when Touch ID isn't available.
+    private func authenticate(_ reason: String, then: @escaping @MainActor () -> Void) {
+        popover.performClose(nil)
+        let ctx = LAContext()
+        var err: NSError?
+        guard ctx.canEvaluatePolicy(.deviceOwnerAuthentication, error: &err) else {
+            // No password or Touch ID set up on this Mac: there is nothing to check against.
+            then(); return
+        }
+        ctx.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { ok, _ in
+            guard ok else { return }
+            DispatchQueue.main.async { MainActor.assumeIsolated { then() } }
+        }
+    }
+
+    /// Asks for a list name; files `item` under it when one is given.
+    private func newList(for item: ClipItem?) {
         popover.performClose(nil)
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
+        alert.messageText = "New list"
+        alert.informativeText = "Items in a list are kept until you delete them."
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
+        field.placeholderString = "For example: Work, Addresses, Replies"
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Create")
+        alert.addButton(withTitle: "Cancel")
+        alert.window.initialFirstResponder = field
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let name = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        store.addList(name)
+        if let item { store.setList(item, name) }
+        panel.filter = .list(name)
+        reopen()
+    }
+
+    private func stamp() -> String {
+        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"; return f.string(from: Date())
+    }
+
+    private func exportBackup() {
+        popover.performClose(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        let save = NSSavePanel()
+        save.nameFieldStringValue = "Clipboard History \(stamp()).json"
+        save.allowedContentTypes = [.json]
+        guard save.runModal() == .OK, let url = save.url else { return }
+        do { try store.exportBackup(to: url) } catch { showError("Couldn't save the backup", error) }
+    }
+
+    private func exportText() {
+        popover.performClose(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        let save = NSSavePanel()
+        save.nameFieldStringValue = "Clipboard History \(stamp()).txt"
+        save.allowedContentTypes = [.plainText]
+        guard save.runModal() == .OK, let url = save.url else { return }
+        do { try store.exportText(to: url) } catch { showError("Couldn't export the text", error) }
+    }
+
+    private func importBackup() {
+        popover.performClose(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        let open = NSOpenPanel()
+        open.allowedContentTypes = [.json]
+        open.allowsMultipleSelection = false
+        guard open.runModal() == .OK, let url = open.url else { return }
+        do {
+            let added = try store.importBackup(from: url)
+            let alert = NSAlert()
+            alert.messageText = added == 0 ? "Nothing new in that backup" : "Restored \(added) item\(added == 1 ? "" : "s")"
+            alert.informativeText = "Items already in your history were kept as they are."
+            alert.runModal()
+        } catch { showError("That file isn't a Clipboard History backup", error) }
+    }
+
+    private func chooseSync() {
+        popover.performClose(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        let open = NSOpenPanel()
+        open.canChooseDirectories = true
+        open.canChooseFiles = false
+        open.canCreateDirectories = true
+        open.prompt = "Sync Here"
+        open.message = "Pick a folder that your other Macs also see, such as one in iCloud Drive or Dropbox. Private items stay locked on every Mac."
+        if let icloud = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("Mobile Documents/com~apple~CloudDocs"), FileManager.default.fileExists(atPath: icloud.path) {
+            open.directoryURL = icloud
+        }
+        guard open.runModal() == .OK, let url = open.url else { return }
+        store.startSync(url)
+    }
+
+    private func showError(_ title: String, _ error: Error) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = error.localizedDescription
+        alert.runModal()
+    }
+
+    private func confirmClear() {
+        popover.performClose(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        let n = store.items.filter { !$0.pinned }.count
+        let alert = NSAlert()
         alert.messageText = "Clear clipboard history?"
-        alert.informativeText = "This removes \(store.unpinnedCount) items. Pinned items are kept. This can't be undone."
+        alert.informativeText = "This removes \(n) items. Pinned items are kept. This can't be undone."
         alert.addButton(withTitle: "Clear")
         alert.addButton(withTitle: "Cancel")
         alert.buttons.first?.hasDestructiveAction = true

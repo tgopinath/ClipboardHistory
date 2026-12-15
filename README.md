@@ -27,15 +27,40 @@ On Windows the shortcuts use Ctrl instead of ⌘: **Ctrl+Alt+H** opens it, **Ctr
 ## Use
 
 - Click the clipboard icon in the menu bar, or press **⌃⌘V** anywhere.
-- Type to search. **↑ ↓** to move, **↩** to copy the item, **⌘1–9** to pick one of the first nine.
-- Hover an item and click the copy icon to copy just that one. **Copy All** (top right, or **⇧⌘C**) copies every item in the list — or only the search matches — with text joined line by line.
+- Type to search. **↑ ↓** to move, **↩** to copy the item, **⌘1–9** to pick one of the first nine. **Tab** switches between History and Snippets.
+- Hover an item and click the copy icon to copy just that one. **Copy All** (top right, or **⇧⌘C**) copies every item in the list — or only the search matches — with text joined line by line. Private items are always left out.
 - **⌘P** pins the selected item; pinned items stay at the top and never drop off. **⌘⌫** deletes it.
 - Right-click the menu bar icon to pause recording, clear history or quit.
 
-The gear menu sets how many items to keep, launch at login (turned on the first time you run it), pause, and "Paste automatically after picking". That last option needs Accessibility permission, which macOS asks for when you turn it on.
+### Lists
+
+File clips under named lists (Work, Addresses, Replies…) from an item's **⋯** menu or right-click → **Move to list**. The filter menu next to the tabs shows one list, or just pinned, image or private items. Items in a list are never dropped when history fills up.
+
+### Snippets
+
+The **Snippets** tab keeps text you reuse. Click **New** (or **⌘N**), or choose **Save as snippet…** on any text clip. These placeholders are filled in when you paste: `{date}`, `{time}`, `{day}`, `{iso}` (2026-12-15) and `{clipboard}` (whatever you copied last).
+
+### Private items
+
+**Make private** (or **⌘L**) hides an item's text as ••••, leaves it out of search and Copy All, and asks for Touch ID or your Mac password before it is copied. The lock button next to the filter shows private items until the panel closes. A private item is marked as concealed on the clipboard, so other clipboard tools skip it too.
+
+### Text in images and smart actions
+
+Text in copied images is read on the Mac (Apple Vision, nothing is uploaded), so screenshots are searchable and **Copy text from image** gives you the words. Text clips that hold a link, email address, phone number or street address get a one-click button to open, write, call or show it on a map.
+
+### Backup and sync
+
+The gear menu has **Back up history…** (one JSON file, images included), **Restore from backup…** (adds anything missing, keeps what you have) and **Export text…**. **Sync through a folder…** keeps history, lists and snippets the same on every Mac that points at the same iCloud Drive or Dropbox folder; deletions sync too.
+
+The gear menu also sets how many items to keep, launch at login (turned on the first time you run it), pause, and "Paste automatically after picking". That last option needs Accessibility permission, which macOS asks for when you turn it on.
 
 Text and images are saved. Items that password managers mark as secret are skipped. History is stored in `~/Library/Application Support/ClipboardHistory/`.
 
+Lists, snippets, private items, text in images, smart actions, backup and sync are in the macOS app (1.1). The Windows app has the 1.0 features for now.
+
 ## Screenshots
+
+`tools/selftest.sh` checks the history store (old files, snippets, smart actions, text in images, backup and sync) in a throwaway home folder.
+
 
 `tools/make-shots.sh` renders `prototype/shots/` from the app's own SwiftUI views with sample data in a throwaway home folder, so your real history is never read. `prototype/index.html` is the screens page used by the portfolio.

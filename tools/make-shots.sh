@@ -10,7 +10,7 @@ mkdir -p "$T/home" "$T/out" prototype/shots
 # The image item in the sample list: any screenshot works; pass one as $1 or the app icon is used twice.
 SAMPLE=${1:-Icon/AppIcon-1024.png}
 HOME="$T/home" CFFIXED_USER_HOME="$T/home" "$T/shots" Icon/AppIcon-1024.png "$SAMPLE" "$T/out"
-for f in panel-light panel-dark search-light search-dark; do
+for f in panel-light panel-dark search-light search-dark snippets-light snippets-dark editor-light; do
   sips -s format jpeg -s formatOptions 88 --resampleWidth 600 "$T/out/$f.png" --out "prototype/shots/$f.jpg" >/dev/null
 done
 sips -s format png --resampleWidth 256 Icon/AppIcon-1024.png --out prototype/shots/icon-256.png >/dev/null
