@@ -71,5 +71,48 @@ func check(_ ok: Bool, _ name: String) { print(ok ? "PASS" : "FAIL", name); if !
 
     s.copyAll(s.items)
     check(!(NSPasteboard.general.string(forType: .string) ?? "").contains("secret"), "Copy All leaves out private items")
+
+    // Merging several clips
+    let parts = ["alpha", "beta\n", "gamma"]
+    check(MergeSeparator.newLine.join(parts) == "alpha\nbeta\ngamma", "merge with new lines")
+    check(MergeSeparator.blankLine.join(parts) == "alpha\n\nbeta\n\ngamma", "merge with blank lines")
+    check(MergeSeparator.comma.join(parts) == "alpha, beta, gamma", "merge with commas")
+    check(MergeSeparator.space.join(parts + ["  "]) == "alpha beta gamma", "merge skips empty clips")
+    check(MergeSeparator.tab.join(parts) == "alpha\tbeta\tgamma", "merge with tabs")
+    check(MergeSeparator.bullets.join(parts) == "• alpha\n• beta\n• gamma", "merge as bullets")
+    check(MergeSeparator.numbered.join(parts) == "1. alpha\n2. beta\n3. gamma", "merge as numbered list")
+    check(MergeSeparator.custom.join(parts, custom: " | ") == "alpha | beta | gamma", "merge with custom separator")
+    check(MergeSeparator.custom.join(["a", "b"], custom: "\\n--\\n") == "a\n--\nb", "custom separator understands \\n")
+
+    let m1 = ClipItem(kind: .text, text: "first", date: Date()), m2 = ClipItem(kind: .text, text: "second", date: Date())
+    var m3 = ClipItem(kind: .text, text: "hidden", date: Date()); m3.locked = true
+    var m4 = ClipItem(kind: .image, imageFile: "x.png", date: Date()); m4.ocr = "words in a picture"
+    s.items += [m1, m2, m3, m4]
+    let before = s.items.count
+    let merged = s.merge([m2, m3, m1, m4], separator: .comma)
+    check(merged == "second, first, words in a picture", "merge keeps the chosen order, skips private, uses image text -> \(merged ?? "nil")")
+    check(NSPasteboard.general.string(forType: .string) == merged, "merge copies the result")
+    check(s.items.count == before, "merge doesn't add a clip unless asked")
+    check(s.merge([m1, m3], separator: .newLine, includePrivate: true) == "first\nhidden", "merge includes private items once unlocked")
+    let saved = s.merge([m1, m2], separator: .space, saveAsClip: true)
+    check(s.items.first?.text == saved && s.items.count == before + 1, "Save as clip adds the merged text to history")
+    check(s.merge([m3], separator: .newLine) == nil, "merging only private items gives nothing")
+
+    // Desktop widget file
+    s.writeWidget()
+    let wf = URL(fileURLWithPath: ProcessInfo.processInfo.environment["CH_WIDGET_DIR"]!).appendingPathComponent("widget.json")
+    let w = WidgetShared.read(from: wf)
+    check(w != nil && !w!.hidden && w!.clips.count == min(ClipStore.widgetCount, s.items.filter { !$0.locked }.count), "widget file written (\(w?.clips.count ?? -1) clips)")
+    check(w.map { !$0.clips.contains { $0.text.contains("hidden") || $0.text.contains("secret") } } ?? false, "widget never shows private clips")
+    check(w?.clips.first?.text == saved, "widget shows the newest clip first")
+    s.showInWidget = false
+    let off = WidgetShared.read(from: wf)
+    check(off?.hidden == true && off?.clips.isEmpty == true, "turning the widget off empties its file")
+    s.showInWidget = true
+    check(WidgetShared.read(from: wf)?.clips.isEmpty == false, "turning it back on fills it again")
+    let id = UUID()
+    check(WidgetShared.command(for: WidgetShared.copyURL(id)) == .copy(id), "widget copy link")
+    check(WidgetShared.command(for: WidgetShared.openURL) == .open, "widget open link")
+    check(WidgetShared.command(for: URL(string: "clipboardhistory://copy?id=nope")!) == nil, "bad widget link ignored")
     exit(failed ? 1 : 0)
 }}

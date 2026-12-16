@@ -63,6 +63,9 @@ figcaption b{color:var(--ink)}
       <li>Keeps 200 items by default (50 to 1000), saved across restarts.</li>
       <li>Opens with <kbd>⌃⌘V</kbd> on a Mac or <kbd>Ctrl+Alt+H</kbd> on Windows. Search as you type, <kbd>↑</kbd> <kbd>↓</kbd> and <kbd>↩</kbd> to pick, <kbd>⌘1–9</kbd> (<kbd>Ctrl+1–9</kbd> on Windows) for the first nine.</li>
       <li>Copy one item, or <kbd>⇧⌘C</kbd> (<kbd>Ctrl+Shift+C</kbd>) Copy All: every item, or only the search matches, joined line by line.</li>
+      <li>Merge several clips: <kbd>⌘</kbd>-click them in the order you want, pick a separator (new line, blank line, space, comma, tab, bullets, numbers or your own), then Merge &amp; Copy or Save as clip. Mac app.</li>
+      <li>A floating panel that stays above other apps, and a movable floating button that opens it. Mac app.</li>
+      <li>A desktop widget with your recent clips; click one to copy it again. Private clips never show there. Mac app.</li>
       <li>Pin items to their own Pinned section, delete, pause recording, clear history.</li>
       <li>Strictly newest first. Picking an old item keeps its original time instead of jumping to the top.</li>
       <li>Skips secrets that password managers mark as concealed.</li>
@@ -85,11 +88,19 @@ figcaption b{color:var(--ink)}
       <figure><div class="panel"><img src="shots/panel-dark.jpg" alt="History panel in dark mode with the third item selected" width="600" height="758" loading="lazy"></div><figcaption><b>Dark mode.</b> Follows the system appearance.</figcaption></figure>
       <figure><div class="panel"><img src="shots/search-dark.jpg" alt="Search results in dark mode" width="600" height="758" loading="lazy"></div><figcaption><b>Search, dark.</b></figcaption></figure>
       <figure><div class="panel"><img src="shots/snippets-light.jpg" alt="Snippets tab: saved texts such as a meeting notes header and a thanks reply, with date and time placeholders" width="600" height="758" loading="lazy"></div><figcaption><b>Snippets.</b> Saved text with {date}, {time} and {clipboard} filled in on paste.</figcaption></figure>
+      <figure><div class="panel"><img src="shots/merge-light.jpg" alt="Three clips chosen for merging, numbered 1 to 3 in the order picked, with a bar at the bottom: 3 to merge, a New line separator menu, a preview, Save as clip and Merge &amp; Copy" width="600" height="758" loading="lazy"></div><figcaption><b>Merge.</b> ⌘-click clips in order, pick a separator, Merge &amp; Copy.</figcaption></figure>
+      <figure><div class="panel"><img src="shots/merge-dark.jpg" alt="The merge selection in dark mode" width="600" height="758" loading="lazy"></div><figcaption><b>Merge, dark.</b></figcaption></figure>
       <figure><div class="panel"><img src="shots/editor-light.jpg" alt="Snippet editor with a name, the text, the list of placeholders and a live preview" width="600" height="758" loading="lazy"></div><figcaption><b>Snippet editor.</b> Shows a preview with today's date.</figcaption></figure>
     </div>
   </section>
 
-  <p class="foot">Built with Swift, SwiftUI and AppKit in a single file on macOS, and C# WinForms on .NET 8 on Windows (installer built by GitHub Actions). History is stored locally on your computer. Source on <a href="https://github.com/tgopinath/ClipboardHistory" target="_blank" rel="noopener">GitHub ↗</a>.</p>
+  <section>
+    <h2>Desktop widget</h2>
+    <p class="sub">Small, medium and large sizes. Click a clip to put it back on the clipboard.</p>
+    <figure><img src="shots/widget-medium.png" alt="Medium widget titled Clipboard with three recent clips: spacing tokens, an image and a git command" width="364" height="170" loading="lazy" style="max-width:100%;height:auto"></figure>
+  </section>
+
+  <p class="foot">Built with Swift, SwiftUI and AppKit on macOS (one app file plus a WidgetKit widget), and C# WinForms on .NET 8 on Windows (installer built by GitHub Actions). History is stored locally on your computer. Source on <a href="https://github.com/tgopinath/ClipboardHistory" target="_blank" rel="noopener">GitHub ↗</a>.</p>
 </main>
 </body>
 </html>

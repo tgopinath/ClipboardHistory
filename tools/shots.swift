@@ -1,11 +1,12 @@
 import AppKit
 import SwiftUI
+import WidgetKit
 
 @MainActor let noActions = Actions(pick: { _ in }, pickSnippet: { _ in }, copyAll: { _ in }, copyText: { _ in }, open: { _ in },
-    clear: {}, unlock: {}, newList: { _ in }, exportBackup: {}, importBackup: {}, exportText: {}, chooseSync: {}, stopSync: {})
+    clear: {}, unlock: {}, newList: { _ in }, exportBackup: {}, importBackup: {}, exportText: {}, chooseSync: {}, stopSync: {}, merge: { _ in }, openFloating: {})
 
 @MainActor func render(dark: Bool, query: String, selected: Int, file: String, store: ClipStore, settings: Settings,
-                       tab: Tab = .history, filter: Filter = .all, unlocked: Bool = false, editing: Snippet? = nil) {
+                       tab: Tab = .history, filter: Filter = .all, unlocked: Bool = false, editing: Snippet? = nil, picked: [UUID] = []) {
     let panel = Panel(store: store)
     panel.query = query
     panel.tab = tab
@@ -13,6 +14,7 @@ import SwiftUI
     panel.unlocked = unlocked
     panel.editing = editing
     panel.selected = selected
+    panel.picked = picked
     let view = HistoryView(store: store, panel: panel, settings: settings, actions: noActions)
     let bg = dark ? Color(red: 0.165, green: 0.165, blue: 0.18) : Color(red: 0.965, green: 0.965, blue: 0.97)
     let root = view.background(bg).environment(\.colorScheme, dark ? .dark : .light)
@@ -88,6 +90,20 @@ import SwiftUI
         render(dark: true, query: "", selected: 0, file: o + "/snippets-dark.png", store: store, settings: settings, tab: .snippets)
         render(dark: false, query: "", selected: 0, file: o + "/editor-light.png", store: store, settings: settings,
                editing: store.snippets.first)
+        let toMerge = [5, 2, 4].map { store.items[$0].id }
+        render(dark: false, query: "", selected: 3, file: o + "/merge-light.png", store: store, settings: settings, picked: toMerge)
+        render(dark: true, query: "", selected: 3, file: o + "/merge-dark.png", store: store, settings: settings, picked: toMerge)
+        // The widget, drawn from its own view with the same sample clips.
+        let clips = WidgetClips(clips: store.widgetClips, hidden: false, written: now)
+        for (fam, w, h, name) in [(WidgetFamily.systemSmall, 170.0, 170.0, "widget-small"), (.systemMedium, 364, 170, "widget-medium"), (.systemLarge, 364, 382, "widget-large")] {
+            let v = ClipWidgetView(entry: ClipEntry(date: now, data: clips), size: fam, links: false).padding(14)
+                .frame(width: w, height: h).background(Color(nsColor: .windowBackgroundColor))
+                .clipShape(RoundedRectangle(cornerRadius: 22))
+            let r = ImageRenderer(content: v.environment(\.colorScheme, .light)); r.scale = 2
+            if let tiff = r.nsImage?.tiffRepresentation, let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) {
+                try! png.write(to: URL(fileURLWithPath: o + "/\(name).png"))
+            }
+        }
         print("done")
     }
 }

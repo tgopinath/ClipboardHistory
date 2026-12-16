@@ -6,6 +6,8 @@ import CryptoKit
 import Vision
 import LocalAuthentication
 import UniformTypeIdentifiers
+import WidgetKit
+import Combine
 
 // MARK: - Model
 
@@ -124,6 +126,40 @@ enum OCR {
     }
 }
 
+/// How merged clips are joined.
+enum MergeSeparator: String, CaseIterable, Identifiable {
+    case newLine, blankLine, space, comma, tab, bullets, numbered, custom
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .newLine: "New line"
+        case .blankLine: "Blank line"
+        case .space: "Space"
+        case .comma: "Comma"
+        case .tab: "Tab"
+        case .bullets: "Bulleted list"
+        case .numbered: "Numbered list"
+        case .custom: "Custom…"
+        }
+    }
+
+    /// Joins the texts in the given order. `custom` is the separator text for `.custom` ("\n" and "\t" are understood).
+    func join(_ texts: [String], custom: String = "") -> String {
+        let parts = texts.map { $0.trimmingCharacters(in: .newlines) }.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+        switch self {
+        case .newLine: return parts.joined(separator: "\n")
+        case .blankLine: return parts.joined(separator: "\n\n")
+        case .space: return parts.joined(separator: " ")
+        case .comma: return parts.joined(separator: ", ")
+        case .tab: return parts.joined(separator: "\t")
+        case .bullets: return parts.map { "• " + $0 }.joined(separator: "\n")
+        case .numbered: return parts.enumerated().map { "\($0.offset + 1). " + $0.element }.joined(separator: "\n")
+        case .custom:
+            return parts.joined(separator: custom.replacingOccurrences(of: "\\n", with: "\n").replacingOccurrences(of: "\\t", with: "\t"))
+        }
+    }
+}
+
 /// What a backup or the sync folder holds. Dates are ISO 8601 so the Windows app can read the same file.
 struct Archive: Codable {
     var app = "ClipboardHistory"
@@ -158,6 +194,14 @@ final class ClipStore: ObservableObject {
     /// Folder (for example in iCloud Drive or Dropbox) that history is synced through. nil = sync off.
     @Published private(set) var syncFolder: URL?
     @Published private(set) var lastSync: Date?
+    /// Show recent clips in the desktop widget. Private clips never appear there.
+    @Published var showInWidget: Bool {
+        didSet { UserDefaults.standard.set(showInWidget, forKey: "showInWidget"); writeWidget() }
+    }
+    static let widgetCount = 8
+    private var widgetWrite: DispatchWorkItem?
+    private var lastWidget: [WidgetClips.Clip]?
+    private var lastWidgetHidden: Bool?
 
     private let pb = NSPasteboard.general
     private var lastChange: Int
@@ -189,6 +233,7 @@ final class ClipStore: ObservableObject {
         dir = base.appendingPathComponent("ClipboardHistory", isDirectory: true)
         let saved = UserDefaults.standard.integer(forKey: "historyLimit")
         limit = saved > 0 ? saved : 200
+        showInWidget = UserDefaults.standard.object(forKey: "showInWidget") as? Bool ?? true
         lastChange = pb.changeCount
         try? FileManager.default.createDirectory(at: imagesDir, withIntermediateDirectories: true)
         load()
@@ -290,6 +335,20 @@ final class ClipStore: ObservableObject {
         pb.clearContents()
         pb.writeObjects(objects)
         lastChange = pb.changeCount // don't record the combined copy as a new history item
+    }
+
+    /// Merges the chosen clips, in the order given, into one piece of text and copies it.
+    /// Images take part with the text read from them. Private items are left out unless `includePrivate`.
+    /// With `saveAsClip` the result is also added to the history as a new clip.
+    @discardableResult
+    func merge(_ list: [ClipItem], separator: MergeSeparator, custom: String = "", includePrivate: Bool = false,
+               saveAsClip: Bool = false) -> String? {
+        let texts = list.filter { includePrivate || !$0.locked }.compactMap { $0.kind == .text ? $0.text : $0.ocr }
+        let merged = separator.join(texts, custom: custom)
+        guard !merged.isEmpty else { return nil }
+        if saveAsClip { addText(merged) }
+        copyText(merged)
+        return merged
     }
 
     /// Text currently on the clipboard, for the {clipboard} snippet placeholder.
@@ -397,7 +456,44 @@ final class ClipStore: ObservableObject {
         if let data = try? JSONEncoder().encode(snippets) { try? data.write(to: snippetsURL, options: .atomic) }
         if let data = try? JSONEncoder().encode(Meta(lists: lists, deleted: deleted)) { try? data.write(to: metaURL, options: .atomic) }
         scheduleSyncWrite()
+        scheduleWidgetWrite()
     }
+
+    // MARK: Desktop widget
+
+    /// The newest clips that may be shown outside the app: never private ones, text cut short.
+    var widgetClips: [WidgetClips.Clip] {
+        items.filter { !$0.locked }.sorted { $0.date > $1.date }.prefix(Self.widgetCount).map { item in
+            let raw = item.kind == .text ? (item.text ?? "") : (item.ocr ?? "")
+            let text = raw.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }.joined(separator: " ")
+            return WidgetClips.Clip(id: item.id, text: String(text.prefix(240)), isImage: item.kind == .image,
+                                    pinned: item.pinned, date: item.date)
+        }
+    }
+
+    private func scheduleWidgetWrite() {
+        guard WidgetShared.fileURL != nil else { return }
+        widgetWrite?.cancel()
+        let work = DispatchWorkItem { [weak self] in MainActor.assumeIsolated { self?.writeWidget() } }
+        widgetWrite = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: work)
+    }
+
+    /// Writes the widget file now (only when something it shows changed) and asks the widget to redraw.
+    func writeWidget() {
+        guard let url = WidgetShared.fileURL else { return }
+        let clips = showInWidget ? widgetClips : []
+        guard clips != lastWidget || lastWidgetHidden != !showInWidget else { return }
+        let payload = WidgetClips(clips: clips, hidden: !showInWidget, written: Date())
+        guard let data = try? WidgetShared.encoder.encode(payload) else { return }
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        guard (try? data.write(to: url, options: .atomic)) != nil else { return }
+        lastWidget = clips; lastWidgetHidden = !showInWidget
+        WidgetCenter.shared.reloadAllTimelines()
+    }
+
+    func item(id: UUID) -> ClipItem? { items.first { $0.id == id } }
 
     // MARK: Backup
 
@@ -563,9 +659,20 @@ final class Settings: ObservableObject {
         }
     }
 
+    /// A small round button that floats above every window; click it to open the floating panel.
+    @Published var floatingButton: Bool {
+        didSet { UserDefaults.standard.set(floatingButton, forKey: "floatingButton") }
+    }
+    /// The floating panel stays on screen after you pick a clip, instead of closing.
+    @Published var keepPanelOpen: Bool {
+        didSet { UserDefaults.standard.set(keepPanelOpen, forKey: "keepPanelOpen") }
+    }
+
     init() {
         launchAtLogin = SMAppService.mainApp.status == .enabled
         autoPaste = UserDefaults.standard.bool(forKey: "autoPaste")
+        floatingButton = UserDefaults.standard.bool(forKey: "floatingButton")
+        keepPanelOpen = UserDefaults.standard.bool(forKey: "keepPanelOpen")
         // Turn on launch at login the first time the app runs, so history keeps recording after a restart.
         if !UserDefaults.standard.bool(forKey: "didFirstLaunch") {
             UserDefaults.standard.set(true, forKey: "didFirstLaunch")
@@ -606,6 +713,16 @@ final class Panel: ObservableObject {
     @Published var unlocked = false
     /// The snippet being written or edited, shown in place of the list.
     @Published var editing: Snippet?
+    /// Clips chosen for merging, in the order they were chosen.
+    @Published var picked: [UUID] = []
+    @Published var mergeSeparator: MergeSeparator = MergeSeparator(rawValue: UserDefaults.standard.string(forKey: "mergeSeparator") ?? "") ?? .newLine {
+        didSet { UserDefaults.standard.set(mergeSeparator.rawValue, forKey: "mergeSeparator") }
+    }
+    @Published var customSeparator = UserDefaults.standard.string(forKey: "customSeparator") ?? " | " {
+        didSet { UserDefaults.standard.set(customSeparator, forKey: "customSeparator") }
+    }
+    /// True while the panel is shown as the floating window rather than the menu bar popover.
+    @Published var floating = false
     /// One clock for every row, so all "… ago" labels are worked out from the same moment.
     @Published private(set) var now = Date()
     let store: ClipStore
@@ -657,7 +774,23 @@ final class Panel: ObservableObject {
         selected = max(0, min(count - 1, selected + delta))
     }
 
-    func reset() { query = ""; selected = 0; now = Date(); unlocked = false; editing = nil }
+    func reset() { query = ""; selected = 0; now = Date(); unlocked = false; editing = nil; picked = [] }
+
+    /// Adds a clip to the merge selection, or takes it out.
+    func togglePick(_ item: ClipItem) {
+        if let i = picked.firstIndex(of: item.id) { picked.remove(at: i) } else { picked.append(item.id) }
+    }
+
+    /// Shift-click: adds every clip between the last one chosen and this one, in list order.
+    func pickRange(to item: ClipItem) {
+        let v = visible
+        guard let last = picked.last, let a = v.firstIndex(where: { $0.id == last }),
+              let b = v.firstIndex(where: { $0.id == item.id }) else { togglePick(item); return }
+        for i in (a <= b ? Array(a...b) : Array((b...a).reversed())) where !picked.contains(v[i].id) { picked.append(v[i].id) }
+    }
+
+    /// Merge order (1-based) of a clip, if it is chosen.
+    func pickOrder(_ item: ClipItem) -> Int? { picked.firstIndex(of: item.id).map { $0 + 1 } }
 }
 
 /// Everything the panel asks the app to do. Kept in one place so the views stay simple.
@@ -676,6 +809,8 @@ struct Actions {
     var exportText: () -> Void
     var chooseSync: () -> Void
     var stopSync: () -> Void
+    var merge: (_ saveAsClip: Bool) -> Void
+    var openFloating: () -> Void
 }
 
 // MARK: - Views
@@ -698,7 +833,7 @@ struct HistoryView: View {
                 Divider()
                 if panel.tab == .history { historyList } else { snippetList }
                 Divider()
-                footer
+                if panel.tab == .history && !panel.picked.isEmpty { mergeBar } else { footer }
             }
         }
         .frame(width: 380, height: 480)
@@ -799,9 +934,17 @@ struct HistoryView: View {
                             }
                             ClipRow(item: item, index: index, store: store, isSelected: index == panel.selected,
                                     now: panel.now, revealed: panel.unlocked, actions: actions,
+                                    mergeOrder: panel.pickOrder(item), selecting: !panel.picked.isEmpty,
+                                    onTogglePick: { panel.togglePick($0) },
                                     onSnippet: { panel.editing = Snippet(name: String(($0.text ?? "").prefix(30)), text: $0.text ?? "") })
                                 .id(item.id)
-                                .onTapGesture { actions.pick(item) }
+                                .onTapGesture {
+                                    // ⌘-click or ⇧-click chooses clips to merge; while choosing, a plain click does too.
+                                    let mods = NSEvent.modifierFlags
+                                    if mods.contains(.shift) { panel.pickRange(to: item) }
+                                    else if mods.contains(.command) || !panel.picked.isEmpty { panel.togglePick(item) }
+                                    else { actions.pick(item) }
+                                }
                                 .onHover { if $0 { panel.selected = index } }
                         }
                     }
@@ -834,6 +977,42 @@ struct HistoryView: View {
         }
     }
 
+    /// Shown while clips are chosen: how to join them, then merge and copy (optionally keeping the result as a clip).
+    private var mergeBar: some View {
+        VStack(spacing: 6) {
+            HStack(spacing: 8) {
+                Text("\(panel.picked.count) to merge").font(.caption.weight(.semibold))
+                Picker("Join with", selection: $panel.mergeSeparator) {
+                    ForEach(MergeSeparator.allCases) { Text($0.title).tag($0) }
+                }
+                .labelsHidden().controlSize(.small).fixedSize()
+                if panel.mergeSeparator == .custom {
+                    TextField("Separator", text: $panel.customSeparator)
+                        .textFieldStyle(.roundedBorder).controlSize(.small).frame(width: 70)
+                        .help("Text placed between clips. \\n is a new line, \\t a tab.")
+                }
+                Spacer()
+                Button { panel.picked = [] } label: { Image(systemName: "xmark.circle.fill") }
+                    .buttonStyle(.plain).foregroundStyle(.secondary).help("Clear the selection")
+            }
+            HStack(spacing: 8) {
+                Text(mergePreview).font(.caption2).foregroundStyle(.tertiary).lineLimit(1).truncationMode(.tail)
+                Spacer()
+                Button("Save as clip") { actions.merge(true) }
+                    .controlSize(.small).help("Merge, copy, and keep the result in your history")
+                Button("Merge & Copy") { actions.merge(false) }
+                    .controlSize(.small).buttonStyle(.borderedProminent).help("Merge and copy (⌘M)")
+            }
+        }
+        .padding(.horizontal, 12).padding(.vertical, 8)
+    }
+
+    private var mergePreview: String {
+        let chosen = panel.picked.compactMap(store.item(id:)).filter { panel.unlocked || !$0.locked }
+        let text = panel.mergeSeparator.join(chosen.compactMap { $0.kind == .text ? $0.text : $0.ocr }, custom: panel.customSeparator)
+        return text.isEmpty ? "Nothing to merge yet" : text.replacingOccurrences(of: "\n", with: " ↵ ").replacingOccurrences(of: "\t", with: " ⇥ ")
+    }
+
     private var footer: some View {
         HStack {
             Text("\(store.unpinnedCount) of \(store.limit)")
@@ -847,7 +1026,7 @@ struct HistoryView: View {
                     .help(store.lastSync.map { "Synced \(ClipRow.ago($0, now: panel.now))" } ?? "Sync on")
             }
             Spacer()
-            Text("↩ paste  ⌘1–9 quick pick")
+            Text("↩ paste  ⌘1–9 pick  ⌘-click merge")
                 .font(.caption2).foregroundStyle(.tertiary)
             Menu {
                 Picker("Keep last", selection: $store.limit) {
@@ -856,6 +1035,13 @@ struct HistoryView: View {
                 Toggle("Paste automatically after picking", isOn: $settings.autoPaste)
                 Toggle("Launch at login", isOn: $settings.launchAtLogin)
                 Toggle("Pause recording", isOn: $store.paused)
+                Divider()
+                if !panel.floating {
+                    Button("Open as floating panel", action: actions.openFloating)
+                }
+                Toggle("Show floating button", isOn: $settings.floatingButton)
+                Toggle("Keep floating panel open after picking", isOn: $settings.keepPanelOpen)
+                Toggle("Show recent clips in desktop widget", isOn: $store.showInWidget)
                 Divider()
                 if let folder = store.syncFolder {
                     Button("Sync folder: \(folder.lastPathComponent)") {}.disabled(true)
@@ -902,6 +1088,9 @@ struct ClipRow: View {
     let now: Date
     let revealed: Bool
     let actions: Actions
+    var mergeOrder: Int? = nil
+    var selecting = false
+    var onTogglePick: (ClipItem) -> Void = { _ in }
     var onSnippet: (ClipItem) -> Void
     @State private var hovering = false
 
@@ -928,9 +1117,15 @@ struct ClipRow: View {
 
     var body: some View {
         HStack(alignment: .center, spacing: 10) {
+            if selecting {
+                Image(systemName: mergeOrder.map { $0 <= 50 ? "\($0).circle.fill" : "checkmark.circle.fill" } ?? "circle")
+                    .font(.system(size: 15))
+                    .foregroundStyle(mergeOrder == nil ? AnyShapeStyle(.tertiary) : AnyShapeStyle(Color.accentColor))
+                    .help(mergeOrder == nil ? "Click to add to the merge" : "Merge position \(mergeOrder!)")
+            }
             preview
             Spacer(minLength: 4)
-            if hovering {
+            if hovering && !selecting {
                 if let smart {
                     Button { actions.open(smart.url) } label: { Image(systemName: smart.icon) }
                         .buttonStyle(.borderless).help(smart.label)
@@ -962,7 +1157,11 @@ struct ClipRow: View {
         .padding(.horizontal, 8).padding(.vertical, 7)
         .background(
             RoundedRectangle(cornerRadius: 6)
-                .fill(isSelected ? Color.accentColor.opacity(0.18) : Color.clear)
+                .fill(mergeOrder != nil ? Color.accentColor.opacity(0.12) : isSelected ? Color.accentColor.opacity(0.18) : Color.clear)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 6)
+                .strokeBorder(isSelected && mergeOrder != nil ? Color.accentColor.opacity(0.5) : Color.clear)
         )
         .contentShape(Rectangle())
         .onHover { hovering = $0 }
@@ -971,6 +1170,7 @@ struct ClipRow: View {
 
     @ViewBuilder private var menuItems: some View {
         Button("Copy") { actions.pick(item) }
+        Button(mergeOrder == nil ? "Select to merge (⌘-click)" : "Remove from merge") { onTogglePick(item) }
         if let smart { Button(smart.label) { actions.open(smart.url) } }
         if item.kind == .image, let text = item.ocr, !hidden {
             Button("Copy text from image") { actions.copyText(text) }
@@ -1153,6 +1353,94 @@ func statusIcon() -> NSImage {
     }
 }
 
+// MARK: - Floating panel and floating button
+
+/// A panel that floats above other windows and can take typing without bringing the app forward,
+/// so the app you were in stays active and auto-paste goes straight into it.
+final class FloatingPanel: NSPanel {
+    init(content: NSView) {
+        super.init(contentRect: NSRect(x: 0, y: 0, width: 380, height: 500),
+                   styleMask: [.titled, .closable, .fullSizeContentView, .nonactivatingPanel, .utilityWindow],
+                   backing: .buffered, defer: false)
+        title = "Clipboard History"
+        titleVisibility = .hidden
+        titlebarAppearsTransparent = true
+        isFloatingPanel = true
+        level = .floating
+        hidesOnDeactivate = false
+        isMovableByWindowBackground = true
+        isReleasedWhenClosed = false
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        let wrapper = NSView(frame: NSRect(x: 0, y: 0, width: 380, height: 500))
+        content.frame = NSRect(x: 0, y: 0, width: 380, height: 480)
+        content.autoresizingMask = [.width, .height]
+        wrapper.addSubview(content)
+        contentView = wrapper
+        setContentSize(NSSize(width: 380, height: 500))
+        setFrameAutosaveName("ClipboardHistoryFloatingPanel")
+    }
+    override var canBecomeKey: Bool { true }
+}
+
+/// The round button: drag it anywhere, click it to show or hide the floating panel. Its spot is remembered.
+final class FloatingButtonView: NSView {
+    var onClick: () -> Void = {}
+    private var downAt: NSPoint = .zero
+    private var dragged = false
+
+    override func draw(_ dirtyRect: NSRect) {
+        let r = bounds.insetBy(dx: 3, dy: 3)
+        NSGraphicsContext.current?.saveGraphicsState()
+        let shadow = NSShadow(); shadow.shadowBlurRadius = 3; shadow.shadowOffset = NSSize(width: 0, height: -1)
+        shadow.shadowColor = NSColor.black.withAlphaComponent(0.35); shadow.set()
+        NSColor.controlAccentColor.setFill()
+        NSBezierPath(ovalIn: r).fill()
+        NSGraphicsContext.current?.restoreGraphicsState()
+        if let sym = NSImage(systemSymbolName: "list.clipboard", accessibilityDescription: "Clipboard History")?
+            .withSymbolConfiguration(.init(pointSize: 17, weight: .semibold)) {
+            let tinted = NSImage(size: sym.size, flipped: false) { rect in
+                sym.draw(in: rect); NSColor.white.set(); rect.fill(using: .sourceAtop); return true
+            }
+            tinted.draw(at: NSPoint(x: bounds.midX - sym.size.width / 2, y: bounds.midY - sym.size.height / 2),
+                        from: .zero, operation: .sourceOver, fraction: 1)
+        }
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with event: NSEvent) { downAt = NSEvent.mouseLocation; dragged = false }
+    override func mouseDragged(with event: NSEvent) {
+        guard let window else { return }
+        let now = NSEvent.mouseLocation
+        if !dragged && hypot(now.x - downAt.x, now.y - downAt.y) < 3 { return }
+        dragged = true
+        window.setFrameOrigin(NSPoint(x: window.frame.origin.x + event.deltaX, y: window.frame.origin.y - event.deltaY))
+    }
+    override func mouseUp(with event: NSEvent) {
+        if dragged { window?.saveFrame(usingName: "ClipboardHistoryFloatingButton") } else { onClick() }
+    }
+}
+
+final class FloatingButton: NSPanel {
+    let button = FloatingButtonView(frame: NSRect(x: 0, y: 0, width: 46, height: 46))
+    init() {
+        super.init(contentRect: NSRect(x: 0, y: 0, width: 46, height: 46),
+                   styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = false
+        level = .floating
+        hidesOnDeactivate = false
+        isReleasedWhenClosed = false
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        contentView = button
+        button.toolTip = "Clipboard History: click to open, drag to move"
+        if !setFrameUsingName("ClipboardHistoryFloatingButton"), let screen = NSScreen.main {
+            setFrameOrigin(NSPoint(x: screen.visibleFrame.maxX - 70, y: screen.visibleFrame.midY))
+        }
+    }
+    override var canBecomeKey: Bool { false }
+}
+
 // MARK: - App delegate (status bar item + popover)
 
 @MainActor
@@ -1164,6 +1452,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private lazy var panel = Panel(store: store)
     private var hotKey: HotKey?
     private var keyMonitor: Any?
+    private var floatingPanel: FloatingPanel?
+    private var floatingButton: FloatingButton?
+    private var subscriptions = Set<AnyCancellable>()
+    /// Popover or floating panel: whichever is in front and taking keys.
+    private var panelIsActive: Bool { popover.isShown || (floatingPanel?.isKeyWindow ?? false) }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -1193,8 +1486,90 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         store.onRecord = { [weak self] in self?.pulseIcon() }
 
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, self.popover.isShown, self.panel.editing == nil else { return event }
+            guard let self, self.panelIsActive, self.panel.editing == nil else { return event }
             return self.handleKey(event) ? nil : event
+        }
+
+        settings.$floatingButton.removeDuplicates()
+            .sink { [weak self] on in DispatchQueue.main.async { MainActor.assumeIsolated { self?.showFloatingButton(on) } } }
+            .store(in: &subscriptions)
+
+        // Links from the desktop widget: clipboardhistory://copy?id=… and clipboardhistory://open
+        NSAppleEventManager.shared().setEventHandler(self, andSelector: #selector(handleURL(_:reply:)),
+                                                     forEventClass: AEEventClass(kInternetEventClass),
+                                                     andEventID: AEEventID(kAEGetURL))
+        store.writeWidget()
+    }
+
+    @objc private func handleURL(_ event: NSAppleEventDescriptor, reply: NSAppleEventDescriptor) {
+        guard let raw = event.paramDescriptor(forKeyword: keyDirectObject)?.stringValue, let url = URL(string: raw) else { return }
+        switch WidgetShared.command(for: url) {
+        case .copy(let id):
+            // The widget never shows private clips, and a link can't copy one either.
+            guard let item = store.item(id: id), !item.locked else { return }
+            store.copy(item)
+            pulseIcon()
+        case .open: togglePopover()
+        case nil: break
+        }
+    }
+
+    // MARK: Floating panel and button
+
+    private func showFloatingButton(_ on: Bool) {
+        if on {
+            if floatingButton == nil {
+                let b = FloatingButton()
+                b.button.onClick = { [weak self] in self?.toggleFloating() }
+                floatingButton = b
+            }
+            floatingButton?.orderFrontRegardless()
+        } else {
+            floatingButton?.orderOut(nil)
+        }
+    }
+
+    private func makeFloatingPanel() -> FloatingPanel {
+        if let floatingPanel { return floatingPanel }
+        let host = NSHostingView(rootView: HistoryView(store: store, panel: panel, settings: settings, actions: makeActions()))
+        let p = FloatingPanel(content: host)
+        if !p.setFrameUsingName("ClipboardHistoryFloatingPanel") { p.center() }
+        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: p, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.panel.floating = false }
+        }
+        floatingPanel = p
+        return p
+    }
+
+    /// Shows the floating panel (next to the floating button when there is one), or hides it.
+    private func toggleFloating() {
+        if let p = floatingPanel, p.isVisible { p.orderOut(nil); panel.floating = false; return }
+        openFloating()
+    }
+
+    private func openFloating() {
+        popover.performClose(nil)
+        let p = makeFloatingPanel()
+        if !p.isVisible { panel.reset() }
+        panel.floating = true
+        if let b = floatingButton, b.isVisible, let screen = b.screen ?? NSScreen.main {
+            // Open beside the button, on whichever side has room.
+            let f = b.frame, vis = screen.visibleFrame
+            var x = f.minX - p.frame.width - 8
+            if x < vis.minX { x = f.maxX + 8 }
+            let y = min(max(f.maxY - p.frame.height, vis.minY), vis.maxY - p.frame.height)
+            p.setFrameOrigin(NSPoint(x: x, y: y))
+        }
+        p.makeKeyAndOrderFront(nil)
+    }
+
+    /// After a pick from the floating panel: close it, or keep it showing but hand the keyboard back.
+    private func releaseFloating() {
+        guard let p = floatingPanel, p.isVisible else { return }
+        if settings.keepPanelOpen {
+            p.orderOut(nil); p.orderFrontRegardless()
+        } else {
+            p.orderOut(nil); panel.floating = false
         }
     }
 
@@ -1212,7 +1587,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             importBackup: { [weak self] in self?.importBackup() },
             exportText: { [weak self] in self?.exportText() },
             chooseSync: { [weak self] in self?.chooseSync() },
-            stopSync: { [weak self] in self?.store.stopSync() }
+            stopSync: { [weak self] in self?.store.stopSync() },
+            merge: { [weak self] in self?.mergePicked(saveAsClip: $0) },
+            openFloating: { [weak self] in self?.openFloating() }
         )
     }
 
@@ -1245,6 +1622,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Shows the popover without resetting search, tab or unlock state.
     private func reopen() {
+        if panel.floating, let p = floatingPanel { p.makeKeyAndOrderFront(nil); return }
         guard let button = statusItem.button, !popover.isShown else { return }
         NSApp.activate(ignoringOtherApps: true)
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
@@ -1278,7 +1656,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case kVK_Return, kVK_ANSI_KeypadEnter:
             if let item = panel.selectedItem { pick(item) } else if let s = panel.selectedSnippet { pickSnippet(s) }
             return true
-        case kVK_Escape: popover.performClose(nil); return true
+        case kVK_Escape:
+            if !panel.picked.isEmpty { panel.picked = [] }
+            else if popover.isShown { popover.performClose(nil) }
+            else { floatingPanel?.orderOut(nil); panel.floating = false }
+            return true
+        case kVK_ANSI_M where cmd:
+            if !panel.picked.isEmpty { mergePicked(saveAsClip: false) }
+            return true
         case kVK_Tab:
             panel.tab = panel.tab == .history ? .snippets : .history
             return true
@@ -1315,9 +1700,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func copyAll(_ list: [ClipItem]) {
         store.copyAll(list)
-        popover.performClose(nil)
-        NSApp.hide(nil)
+        if floatingPanel?.isKeyWindow == true { releaseFloating() } else { popover.performClose(nil); NSApp.hide(nil) }
         pulseIcon()
+    }
+
+    /// Joins the chosen clips in the order they were picked, copies the result and pastes it if that option is on.
+    private func mergePicked(saveAsClip: Bool) {
+        let chosen = panel.picked.compactMap(store.item(id:))
+        guard store.merge(chosen, separator: panel.mergeSeparator, custom: panel.customSeparator,
+                          includePrivate: panel.unlocked, saveAsClip: saveAsClip) != nil else { NSSound.beep(); return }
+        panel.picked = []
+        closeAndReturn()
     }
 
     private func pick(_ item: ClipItem) {
@@ -1339,8 +1732,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Closes the panel, hands focus back to the app the user was in and pastes if that option is on.
     private func closeAndReturn() {
-        popover.performClose(nil)
-        NSApp.hide(nil)
+        if floatingPanel?.isKeyWindow == true {
+            // The floating panel never made the app active, so the app you were in is still in front.
+            releaseFloating()
+        } else {
+            popover.performClose(nil)
+            NSApp.hide(nil)
+        }
         guard settings.autoPaste, AXIsProcessTrusted() else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
             let src = CGEventSource(stateID: .combinedSessionState)
